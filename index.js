@@ -26,11 +26,93 @@ const db = client.db('greenbasket-database');
 const productCollection = db.collection('products');
 const shopCollection = db.collection('shops');
 const customerCollection = db.collection('customers');
+const ordersCollection = db.collection('orders');
 
 app.get('/products', async(req, res)=>{
-  const products = productCollection.find().toArray();
+  const products = await productCollection.find().toArray();
   res.send(products);
 })
+
+// Customer dashboard overview (dynamic stats + recent orders via aggregation)
+app.get('/api/customers/overview', async (req, res) => {
+  try {
+    const userId = String(req.query.userId || '').trim();
+
+    if (!userId) {
+      return res.status(400).json({ message: 'userId is required' });
+    }
+
+    const match = { userId };
+
+    const [statsResult, recentOrders] = await Promise.all([
+      ordersCollection.aggregate([
+        { $match: match },
+        {
+          $group: {
+            _id: null,
+            totalOrders: { $sum: 1 },
+            pending: {
+              $sum: { $cond: [{ $eq: ['$status', 'Pending'] }, 1, 0] },
+            },
+            completed: {
+              $sum: { $cond: [{ $eq: ['$status', 'Delivered'] }, 1, 0] },
+            },
+            cancelled: {
+              $sum: { $cond: [{ $eq: ['$status', 'Cancelled'] }, 1, 0] },
+            },
+            totalSpent: {
+              $sum: {
+                $cond: [
+                  { $eq: ['$status', 'Delivered'] },
+                  { $ifNull: ['$totalAmount', 0] },
+                  0,
+                ],
+              },
+            },
+            activeOrders: {
+              $sum: {
+                $cond: [
+                  {
+                    $in: [
+                      '$status',
+                      [
+                        'Pending',
+                        'Confirmed',
+                        'Processing',
+                        'Ready for Delivery',
+                        'Out for Delivery',
+                      ],
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ]).toArray(),
+      ordersCollection.find(match).sort({ createdAt: -1 }).limit(5).toArray(),
+    ]);
+
+    const stats = statsResult[0] || {};
+
+    res.json({
+      stats: {
+        totalOrders: stats.totalOrders || 0,
+        pending: stats.pending || 0,
+        completed: stats.completed || 0,
+        cancelled: stats.cancelled || 0,
+        totalSpent: stats.totalSpent || 0,
+        activeOrders: stats.activeOrders || 0,
+      },
+      recentOrders,
+    });
+  } catch (error) {
+    console.error('Customer overview error:', error);
+    res.status(500).json({ message: 'Failed to load customer overview' });
+  }
+});
 
 app.get('/', async(req, res)=>{
     res.send('Server is running fine...');

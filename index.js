@@ -23,6 +23,9 @@ export async function connectToMongoDB() {
 
 const mongoClient = await connectToMongoDB();
 const db = client.db('greenbasket-database');
+const productCollection = db.collection('products');
+const shopCollection = db.collection('shops');
+const customerCollection = db.collection('customers');
 
 app.get('/', async(req, res)=>{
     res.send('Server is running fine...');

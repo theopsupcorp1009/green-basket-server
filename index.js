@@ -27,6 +27,11 @@ const productCollection = db.collection('products');
 const shopCollection = db.collection('shops');
 const customerCollection = db.collection('customers');
 
+app.get('/products', async(req, res)=>{
+  const products = productCollection.find().toArray();
+  res.send(products);
+})
+
 app.get('/', async(req, res)=>{
     res.send('Server is running fine...');
 })

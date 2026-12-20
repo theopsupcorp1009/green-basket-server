@@ -285,6 +285,64 @@ app.get('/api/customers/profile', async (req, res) => {
   }
 });
 
+app.put('/api/customers/profile', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const userId = String(body.userId || '').trim();
+
+    if (!userId) {
+      return res.status(400).json({ message: 'userId is required' });
+    }
+
+    const user = await findUserById(userId);
+
+    if (!user) {
+      return res.status(404).json({ message: 'Customer profile not found' });
+    }
+
+    const name = String(body.name ?? '').trim();
+    const phone = String(body.phone ?? '').trim();
+    const address = String(body.address ?? '').trim();
+
+    if (name.length < 2 || name.length > 80) {
+      return res
+        .status(400)
+        .json({ message: 'Full name must be between 2 and 80 characters.' });
+    }
+
+    if (phone && !PHONE_PATTERN.test(phone)) {
+      return res.status(400).json({
+        message: 'Enter a valid phone number (7–20 digits, e.g. +1 555 234 5678).',
+      });
+    }
+
+    if (address && (address.length < 5 || address.length > 300)) {
+      return res
+        .status(400)
+        .json({ message: 'Address must be between 5 and 300 characters.' });
+    }
+
+    // Email is intentionally not editable here; it is the sign-in identity.
+    const updates = {
+      name,
+      phone,
+      address,
+      updatedAt: new Date(),
+    };
+
+    await userCollection.updateOne({ _id: user._id }, { $set: updates });
+
+    res.json({
+      message: 'Profile updated successfully',
+      profile: toProfile({ ...user, ...updates }),
+    });
+  } catch (error) {
+    console.error('Update customer profile error:', error);
+    res.status(500).json({ message: 'Failed to update customer profile' });
+  }
+});
+
+
 
 app.get('/', async (req, res) => {
   res.send('Server is running fine...');

@@ -448,6 +448,48 @@ app.patch('/api/customers/orders/:id/cancel', async (req, res) => {
   }
 });
 
+/* ---------- Coupons ---------- */
+
+app.post('/api/coupons/validate', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const code = String(body.code || '').trim().toUpperCase();
+    const rawSubtotal = Number(body.subtotal);
+
+    if (!code) {
+      return res.status(400).json({ message: 'Enter a coupon code first.' });
+    }
+
+    if (!Number.isFinite(rawSubtotal) || rawSubtotal <= 0) {
+      return res
+        .status(400)
+        .json({ message: 'Add items to your cart before applying a coupon.' });
+    }
+
+    const coupon = await couponsCollection.findOne({ code, active: true });
+
+    if (!coupon) {
+      return res
+        .status(400)
+        .json({ message: 'Invalid coupon code. Please check and try again.' });
+    }
+
+    const subtotal = roundMoney(rawSubtotal);
+    const { discount, error } = evaluateCoupon(coupon, subtotal);
+
+    if (error) {
+      return res.status(400).json({ message: error });
+    }
+
+    res.json({
+      message: `${coupon.code} applied successfully.`,
+      coupon: toPublicCoupon(coupon, discount),
+    });
+  } catch (error) {
+    console.error('Validate coupon error:', error);
+    res.status(500).json({ message: 'Failed to validate coupon' });
+  }
+});
 
 
 

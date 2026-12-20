@@ -1,5 +1,6 @@
 import express from 'express'
 import cors from 'cors'
+import multer from 'multer'
 import 'dotenv/config'
 import { randomBytes } from 'node:crypto';
 import { MongoClient, ObjectId } from 'mongodb';
@@ -19,6 +20,14 @@ const CALLBACK_OUTCOMES = { '/success': 'success', '/fail': 'fail', '/cancel': '
 
 const OBJECT_ID_PATTERN = /^[a-f\d]{24}$/i;
 const PHONE_PATTERN = /^[+\d][\d\s\-()]{6,19}$/;
+const IMAGE_URL_PATTERN = /^https?:\/\/\S+$/i;
+
+// Image uploads are stored on imgbb (the API key stays here on the server)
+const IMGBB_UPLOAD_URL = 'https://api.imgbb.com/1/upload';
+const MAX_IMAGE_MB = 5;
+const MAX_IMAGE_BYTES = MAX_IMAGE_MB * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+const UPLOAD_PURPOSES = ['profile', 'product', 'general'];
 
 const client = new MongoClient(process.env.MONGODB_URL);
 
@@ -96,6 +105,7 @@ const toProfile = (user) => ({
   email: user.email || '',
   phone: user.phone || '',
   address: user.address || '',
+  image: user.image || '',
   role: String(user.role || 'customer').toLowerCase(),
 });
 
@@ -172,11 +182,238 @@ const toPublicCoupon = (coupon, discount) => ({
   discount,
 });
 
+/* ---------- Image uploads (imgbb) ---------- */
+
+// Multer keeps the uploaded file in memory so it can be forwarded to imgbb
+const imageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_IMAGE_BYTES, files: 1 },
+  fileFilter: (req, file, cb) => {
+    if (!ALLOWED_IMAGE_TYPES.includes(file.mimetype)) {
+      const error = new Error('Unsupported image type');
+      error.code = 'UNSUPPORTED_IMAGE_TYPE';
+      return cb(error);
+    }
+
+    cb(null, true);
+  },
+});
+
+// Runs multer and turns its errors into friendly JSON responses
+const handleImageUpload = (req, res, next) => {
+  imageUpload.single('image')(req, res, (error) => {
+    if (!error) return next();
+
+    if (error instanceof multer.MulterError) {
+      if (error.code === 'LIMIT_FILE_SIZE') {
+        return res.status(400).json({
+          message: `Image is too large. The maximum size is ${MAX_IMAGE_MB} MB.`,
+        });
+      }
+
+      return res.status(400).json({
+        message: 'Could not read the uploaded image. Please attach one image file in the "image" field.',
+      });
+    }
+
+    if (error?.code === 'UNSUPPORTED_IMAGE_TYPE') {
+      return res.status(400).json({
+        message: 'Only JPG, PNG, WEBP or GIF images are allowed.',
+      });
+    }
+
+    next(error);
+  });
+};
+
+// Checks the file's first bytes so a renamed file can't sneak past the type check
+const detectImageType = (buffer) => {
+  if (!buffer || buffer.length < 12) return null;
+
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) {
+    return 'image/png';
+  }
+
+  const header = buffer.subarray(0, 12).toString('latin1');
+
+  if (header.startsWith('GIF87a') || header.startsWith('GIF89a')) {
+    return 'image/gif';
+  }
+
+  if (header.startsWith('RIFF') && header.slice(8, 12) === 'WEBP') {
+    return 'image/webp';
+  }
+
+  return null;
+};
+
+const toUploadPurpose = (value) => {
+  const purpose = String(value || '').trim().toLowerCase();
+  return UPLOAD_PURPOSES.includes(purpose) ? purpose : 'general';
+};
+
+// Sends the image bytes to imgbb and returns the hosted URLs
+const uploadImageToImgBB = async ({ buffer, filename, purpose }) => {
+  const apiKey = String(process.env.IMGBB_API_KEY || '').trim();
+
+  if (!apiKey) {
+    const error = new Error('Image uploads are not configured on the server yet.');
+    error.status = 500;
+    throw error;
+  }
+
+  // imgbb wants a short name without the file extension
+  const baseName = String(filename || 'image')
+    .replace(/\.[^.]+$/, '')
+    .replace(/[^a-z0-9_-]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+
+  const formData = new FormData();
+  formData.append('key', apiKey);
+  formData.append('image', buffer.toString('base64'));
+  formData.append('name', `${purpose}-${baseName || 'image'}`.slice(0, 100));
+
+  let response;
+
+  try {
+    response = await fetch(IMGBB_UPLOAD_URL, {
+      method: 'POST',
+      body: formData,
+      signal: AbortSignal.timeout(30000),
+    });
+  } catch (error) {
+    console.error('imgbb request error:', error?.message || error);
+    const uploadError = new Error(
+      'Could not reach the image hosting service. Please try again.'
+    );
+    uploadError.status = 502;
+    throw uploadError;
+  }
+
+  const result = await response.json().catch(() => ({}));
+  const hosted = result?.data;
+
+  if (!response.ok || !result?.success || !hosted?.url) {
+    console.error(
+      'imgbb upload failed:',
+      response.status,
+      result?.error?.message || result?.status_txt || 'Unknown error'
+    );
+    const uploadError = new Error('Image upload failed. Please try again.');
+    uploadError.status = 502;
+    throw uploadError;
+  }
+
+  return {
+    url: hosted.url,
+    displayUrl: hosted.display_url || hosted.url,
+    thumbUrl: hosted.thumb?.url || hosted.url,
+    deleteUrl: hosted.delete_url || '',
+  };
+};
+
+// Validates the uploaded file, sends it to imgbb and returns the hosted details
+const processImageUpload = async (file, purposeValue) => {
+  if (!file) {
+    const error = new Error('Please choose an image file to upload.');
+    error.status = 400;
+    throw error;
+  }
+
+  if (!detectImageType(file.buffer)) {
+    const error = new Error(
+      'That file is not a valid image. Please choose a JPG, PNG, WEBP or GIF image.'
+    );
+    error.status = 400;
+    throw error;
+  }
+
+  return uploadImageToImgBB({
+    buffer: file.buffer,
+    filename: file.originalname,
+    purpose: toUploadPurpose(purposeValue),
+  });
+};
+
+// Shared error responder for the upload routes
+const sendUploadError = (res, error, fallbackMessage) => {
+  const status = error?.status || 500;
+
+  if (status >= 500) {
+    console.error('Image upload error:', error?.message || error);
+  }
+
+  res.status(status).json({
+    message: error?.status ? error.message : fallbackMessage,
+  });
+};
+
 /* ---------- Products ---------- */
 
 app.get('/products', async (req, res) => {
-  const products = await productCollection.find().toArray();
-  res.send(products);
+  try {
+    const products = await productCollection.find().toArray();
+    res.send(products);
+  } catch (error) {
+    console.error('Products error:', error);
+    res.status(500).json({ message: 'Failed to load products' });
+  }
+});
+
+// Uploads one image file (multipart field "image") to imgbb and returns its URL.
+// Used for profile pictures and product images so the browser never sees the API key.
+app.post('/api/uploads/image', handleImageUpload, async (req, res) => {
+  try {
+    const image = await processImageUpload(req.file, req.body?.purpose);
+    res.status(201).json({ message: 'Image uploaded successfully.', ...image });
+  } catch (error) {
+    sendUploadError(res, error, 'Image upload failed. Please try again.');
+  }
+});
+
+// Replaces a product's image with a freshly uploaded file (stored on imgbb)
+app.put('/api/products/:id/image', handleImageUpload, async (req, res) => {
+  try {
+    const productId = String(req.params.id || '').trim();
+
+    if (!OBJECT_ID_PATTERN.test(productId)) {
+      return res.status(400).json({ message: 'Invalid product id' });
+    }
+
+    const product = await productCollection.findOne({
+      _id: new ObjectId(productId),
+    });
+
+    if (!product) {
+      return res.status(404).json({ message: 'Product not found' });
+    }
+
+    const image = await processImageUpload(req.file, 'product');
+    const updatedAt = new Date();
+
+    await productCollection.updateOne(
+      { _id: product._id },
+      { $set: { image: image.url, updatedAt } }
+    );
+
+    res.json({
+      message: 'Product image updated successfully.',
+      product: { ...product, image: image.url, updatedAt },
+      image,
+    });
+  } catch (error) {
+    sendUploadError(res, error, 'Failed to update product image.');
+  }
 });
 
 /* ---------- Customer overview ---------- */
@@ -329,6 +566,24 @@ app.put('/api/customers/profile', async (req, res) => {
       address,
       updatedAt: new Date(),
     };
+
+    // The picture is optional: the page uploads the file first and sends the hosted URL.
+    // Sending an empty string removes the current picture.
+    if (body.image !== undefined) {
+      if (typeof body.image !== 'string') {
+        return res.status(400).json({ message: 'Invalid profile picture.' });
+      }
+
+      const image = body.image.trim();
+
+      if (image && (!IMAGE_URL_PATTERN.test(image) || image.length > 500)) {
+        return res
+          .status(400)
+          .json({ message: 'Profile picture must be a valid http(s) image URL.' });
+      }
+
+      updates.image = image;
+    }
 
     await userCollection.updateOne({ _id: user._id }, { $set: updates });
 

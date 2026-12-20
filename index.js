@@ -393,6 +393,64 @@ app.get('/api/customers/orders/:id', async (req, res) => {
   }
 });
 
+// Customers may only cancel orders that are still Pending
+app.patch('/api/customers/orders/:id/cancel', async (req, res) => {
+  try {
+    const userId = String(req.body?.userId || '').trim();
+    const orderId = String(req.params.id || '').trim();
+
+    if (!userId) {
+      return res.status(400).json({ message: 'userId is required' });
+    }
+
+    if (!OBJECT_ID_PATTERN.test(orderId)) {
+      return res.status(400).json({ message: 'Invalid order id' });
+    }
+
+    const order = await ordersCollection.findOne({
+      _id: new ObjectId(orderId),
+      userId,
+    });
+
+    if (!order) {
+      return res.status(404).json({ message: 'Order not found' });
+    }
+
+    if (order.status !== 'Pending') {
+      return res.status(400).json({
+        message: `Only pending orders can be cancelled. This order is already ${String(order.status || 'processed').toLowerCase()}.`,
+      });
+    }
+
+    const now = new Date();
+
+    await ordersCollection.updateOne(
+      { _id: order._id, status: 'Pending' },
+      {
+        $set: {
+          status: 'Cancelled',
+          cancelledAt: now,
+          cancelReason: 'Cancelled by customer',
+          updatedAt: now,
+        },
+      }
+    );
+
+    const updatedOrder = await ordersCollection.findOne({ _id: order._id });
+
+    res.json({
+      message: 'Order cancelled successfully',
+      order: updatedOrder,
+    });
+  } catch (error) {
+    console.error('Cancel customer order error:', error);
+    res.status(500).json({ message: 'Failed to cancel order' });
+  }
+});
+
+
+
+
 app.get('/', async (req, res) => {
   res.send('Server is running fine...');
 });

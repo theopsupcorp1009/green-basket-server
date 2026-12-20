@@ -342,6 +342,28 @@ app.put('/api/customers/profile', async (req, res) => {
   }
 });
 
+/* ---------- Customer orders ---------- */
+
+app.get('/api/customers/orders', async (req, res) => {
+  try {
+    const userId = String(req.query.userId || '').trim();
+
+    if (!userId) {
+      return res.status(400).json({ message: 'userId is required' });
+    }
+
+    const orders = await ordersCollection
+      .find({ userId })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.json({ orders });
+  } catch (error) {
+    console.error('Customer orders error:', error);
+    res.status(500).json({ message: 'Failed to load orders' });
+  }
+});
+
 
 
 app.get('/', async (req, res) => {

@@ -364,7 +364,34 @@ app.get('/api/customers/orders', async (req, res) => {
   }
 });
 
+app.get('/api/customers/orders/:id', async (req, res) => {
+  try {
+    const userId = String(req.query.userId || '').trim();
+    const orderId = String(req.params.id || '').trim();
 
+    if (!userId) {
+      return res.status(400).json({ message: 'userId is required' });
+    }
+
+    if (!OBJECT_ID_PATTERN.test(orderId)) {
+      return res.status(400).json({ message: 'Invalid order id' });
+    }
+
+    const order = await ordersCollection.findOne({
+      _id: new ObjectId(orderId),
+      userId,
+    });
+
+    if (!order) {
+      return res.status(404).json({ message: 'Order not found' });
+    }
+
+    res.json({ order });
+  } catch (error) {
+    console.error('Customer order detail error:', error);
+    res.status(500).json({ message: 'Failed to load order' });
+  }
+});
 
 app.get('/', async (req, res) => {
   res.send('Server is running fine...');

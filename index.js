@@ -2563,6 +2563,24 @@ app.delete('/api/admin/coupons/:id', async (req, res) => {
   }
 });
 
+// Every order across all stores (newest first) for the admin Manage Orders page.
+app.get('/api/admin/orders', async (req, res) => {
+  try {
+    const auth = await authorizeRole(req.query.adminId, 'admin');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    const orders = await ordersCollection
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.json({ orders, statuses: MANAGER_ORDER_STATUSES });
+  } catch (error) {
+    console.error('Admin orders error:', error);
+    res.status(500).json({ message: 'Failed to load orders' });
+  }
+});
+
 app.get('/api/admin/transactions', async (req, res) => {
   try {
     const auth = await authorizeRole(req.query.adminId, 'admin');

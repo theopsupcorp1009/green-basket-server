@@ -22,6 +22,48 @@ const OBJECT_ID_PATTERN = /^[a-f\d]{24}$/i;
 const PHONE_PATTERN = /^[+\d][\d\s\-()]{6,19}$/;
 const IMAGE_URL_PATTERN = /^https?:\/\/\S+$/i;
 
+// Store manager / admin dashboard rules
+const LOW_STOCK_THRESHOLD = 5;
+const DEFAULT_STORE = Object.freeze({
+  storeId: 'store_valley_organics',
+  storeName: 'Valley Organics',
+});
+const PRODUCT_CATEGORIES = [
+  'Fruits',
+  'Vegetables',
+  'Dairy & Eggs',
+  'Bakery',
+  'Pantry',
+  'Beverages',
+  'Meat & Seafood',
+  'Snacks',
+];
+// Statuses a store manager can pick in Manage Orders (same order as the design)
+const ACTIVE_ORDER_STATUSES = [
+  'Pending',
+  'Confirmed',
+  'Processing',
+  'Ready for Delivery',
+  'Out for Delivery',
+];
+const FINAL_ORDER_STATUSES = ['Delivered', 'Cancelled'];
+const MANAGER_ORDER_STATUSES = [
+  ...ACTIVE_ORDER_STATUSES,
+  ...FINAL_ORDER_STATUSES,
+];
+// Fulfilment moves a store manager may make: an active order can move to any
+// other active step, or be completed / cancelled. Delivered and Cancelled are final.
+const MANAGER_STATUS_TRANSITIONS = Object.fromEntries(
+  MANAGER_ORDER_STATUSES.map((status) => [
+    status,
+    FINAL_ORDER_STATUSES.includes(status)
+      ? []
+      : MANAGER_ORDER_STATUSES.filter((option) => option !== status),
+  ])
+);
+const WEEKDAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const COUPON_CODE_PATTERN = /^[A-Z0-9][A-Z0-9_-]{2,19}$/;
+
 // Image uploads are stored on imgbb (the API key stays here on the server)
 const IMGBB_UPLOAD_URL = 'https://api.imgbb.com/1/upload';
 const MAX_IMAGE_MB = 5;
@@ -99,15 +141,290 @@ const findUserById = async (userId) => {
   return userCollection.findOne({ _id: id });
 };
 
-const toProfile = (user) => ({
-  id: user._id.toString(),
-  name: user.name || '',
-  email: user.email || '',
-  phone: user.phone || '',
-  address: user.address || '',
-  image: user.image || '',
-  role: String(user.role || 'customer').toLowerCase(),
+const normalizeRole = (role) => {
+  const value = String(role || '').trim().toLowerCase();
+  return value || 'customer';
+};
+
+// Managers are tied to a store through user.storeId / user.storeName.
+// Managers created before store assignment existed fall back to the main store.
+const getAssignedStore = (user) => {
+  const storeId = String(user?.storeId || '').trim() || DEFAULT_STORE.storeId;
+  const storeName =
+    String(user?.storeName || '').trim() ||
+    (storeId === DEFAULT_STORE.storeId ? DEFAULT_STORE.storeName : storeId);
+
+  return { storeId, storeName };
+};
+
+const toProfile = (user) => {
+  const role = normalizeRole(user.role);
+  const store =
+    role === 'manager'
+      ? getAssignedStore(user)
+      : {
+          storeId: String(user.storeId || '').trim(),
+          storeName: String(user.storeName || '').trim(),
+        };
+
+  return {
+    id: user._id.toString(),
+    name: user.name || '',
+    email: user.email || '',
+    phone: user.phone || '',
+    address: user.address || '',
+    image: user.image || '',
+    role,
+    storeId: store.storeId,
+    storeName: store.storeName,
+  };
+};
+
+// Confirms the caller exists and holds the required role for staff endpoints.
+// Returns { user } on success or { error: { status, message } } on failure.
+const authorizeRole = async (userId, role) => {
+  const id = String(userId || '').trim();
+  const idLabel = role === 'admin' ? 'adminId' : 'managerId';
+
+  if (!id) {
+    return { error: { status: 400, message: `${idLabel} is required` } };
+  }
+
+  const user = await findUserById(id);
+
+  if (!user) {
+    return {
+      error: {
+        status: 401,
+        message: 'Your account could not be found. Please sign in again.',
+      },
+    };
+  }
+
+  if (normalizeRole(user.role) !== role) {
+    return {
+      error: {
+        status: 403,
+        message:
+          role === 'admin'
+            ? 'Only admins can perform this action.'
+            : 'Only store managers can perform this action.',
+      },
+    };
+  }
+
+  return { user };
+};
+
+const sendAuthError = (res, error) =>
+  res.status(error.status).json({ message: error.message });
+
+// Known stores come from the products collection (plus the default store).
+const getStoreCatalog = async () => {
+  const rows = await productCollection
+    .find({}, { projection: { storeId: 1, storeName: 1 } })
+    .toArray();
+  const stores = new Map([[DEFAULT_STORE.storeId, DEFAULT_STORE.storeName]]);
+
+  for (const row of rows) {
+    const storeId = String(row.storeId || '').trim();
+    if (!storeId) continue;
+
+    const storeName = String(row.storeName || '').trim();
+    stores.set(storeId, storeName || stores.get(storeId) || storeId);
+  }
+
+  return [...stores.entries()]
+    .map(([storeId, storeName]) => ({ storeId, storeName }))
+    .sort((a, b) => a.storeName.localeCompare(b.storeName));
+};
+
+const storeOrderFilter = (storeId) => ({
+  $or: [{ storeId }, { storeIds: storeId }],
 });
+
+const orderBelongsToStore = (order, storeId) =>
+  order?.storeId === storeId ||
+  (Array.isArray(order?.storeIds) && order.storeIds.includes(storeId));
+
+const sumOrderRevenue = (orders) =>
+  roundMoney(
+    orders
+      .filter((order) => order.status !== 'Cancelled')
+      .reduce((sum, order) => sum + (Number(order.totalAmount) || 0), 0)
+  );
+
+const hasAtMostTwoDecimals = (value) =>
+  Math.abs(value * 100 - Math.round(value * 100)) < 1e-6;
+
+// Monday-to-Sunday sales for the current week (UTC), excluding cancelled orders
+const startOfUtcWeek = (date = new Date()) => {
+  const start = new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate())
+  );
+  const day = start.getUTCDay();
+  start.setUTCDate(start.getUTCDate() + (day === 0 ? -6 : 1 - day));
+  return start;
+};
+
+const buildWeeklySales = (orders, now = new Date()) => {
+  const start = startOfUtcWeek(now);
+  const buckets = WEEKDAY_LABELS.map((day, index) => {
+    const date = new Date(start.getTime() + index * 86400000);
+    return { day, date: date.toISOString().slice(0, 10), sales: 0 };
+  });
+
+  for (const order of orders) {
+    if (!order || order.status === 'Cancelled') continue;
+
+    const created = new Date(order.createdAt);
+    if (Number.isNaN(created.getTime())) continue;
+
+    const createdDay = Date.UTC(
+      created.getUTCFullYear(),
+      created.getUTCMonth(),
+      created.getUTCDate()
+    );
+    const index = Math.round((createdDay - start.getTime()) / 86400000);
+
+    if (index >= 0 && index < buckets.length) {
+      buckets[index].sales = roundMoney(
+        buckets[index].sales + (Number(order.totalAmount) || 0)
+      );
+    }
+  }
+
+  return buckets;
+};
+
+// Validates the Add / Edit Product form. Store fields are never taken from the browser.
+const parseProductPayload = (body = {}) => {
+  const name = String(body.name ?? '').trim();
+  if (name.length < 2 || name.length > 100) {
+    return { error: 'Product name must be between 2 and 100 characters.' };
+  }
+
+  const category = String(body.category ?? '').trim();
+  if (!PRODUCT_CATEGORIES.includes(category)) {
+    return {
+      error: `Category must be one of: ${PRODUCT_CATEGORIES.join(', ')}.`,
+    };
+  }
+
+  const price = Number(body.price);
+  if (!Number.isFinite(price) || price <= 0 || price > 100000) {
+    return { error: 'Regular price must be greater than 0 and at most 100000.' };
+  }
+  if (!hasAtMostTwoDecimals(price)) {
+    return { error: 'Regular price can have at most 2 decimal places.' };
+  }
+
+  const rawDiscount = body.discountPrice;
+  let discountPrice = null;
+
+  if (
+    rawDiscount !== undefined &&
+    rawDiscount !== null &&
+    String(rawDiscount).trim() !== ''
+  ) {
+    discountPrice = Number(rawDiscount);
+
+    if (
+      !Number.isFinite(discountPrice) ||
+      discountPrice <= 0 ||
+      discountPrice > 100000
+    ) {
+      return {
+        error: 'Discount price must be greater than 0 and at most 100000.',
+      };
+    }
+    if (!hasAtMostTwoDecimals(discountPrice)) {
+      return { error: 'Discount price can have at most 2 decimal places.' };
+    }
+    if (discountPrice >= price) {
+      return { error: 'Discount price must be lower than the regular price.' };
+    }
+  }
+
+  const unit = String(body.unit ?? '').trim();
+  if (unit.length < 1 || unit.length > 20) {
+    return {
+      error: 'Unit must be between 1 and 20 characters (e.g. 500g, 1kg, 12 pcs).',
+    };
+  }
+
+  const stockText = String(body.stock ?? '').trim();
+  if (!/^\d+$/.test(stockText)) {
+    return { error: 'Stock quantity must be a whole number (0 or more).' };
+  }
+  const stock = Number(stockText);
+  if (!Number.isSafeInteger(stock) || stock > 100000) {
+    return { error: 'Stock quantity must be between 0 and 100000.' };
+  }
+
+  const image = String(body.image ?? '').trim();
+  if (!image) {
+    return { error: 'Please upload a product image.' };
+  }
+  if (!IMAGE_URL_PATTERN.test(image) || image.length > 500) {
+    return { error: 'Product image must be a valid http(s) image URL.' };
+  }
+
+  const description = String(body.description ?? '').trim();
+  if (description.length < 5 || description.length > 600) {
+    return { error: 'Description must be between 5 and 600 characters.' };
+  }
+
+  return {
+    values: {
+      name,
+      category,
+      price: roundMoney(price),
+      discountPrice: discountPrice === null ? null : roundMoney(discountPrice),
+      unit,
+      stock,
+      image,
+      description,
+    },
+  };
+};
+
+const toAdminCoupon = (coupon) => ({
+  _id: coupon._id.toString(),
+  code: coupon.code,
+  type: coupon.type,
+  value: Number(coupon.value) || 0,
+  minOrder: Number(coupon.minOrder) || 0,
+  description: coupon.description || '',
+  active: Boolean(coupon.active),
+  isSample: Boolean(coupon.isSample),
+  createdAt: coupon.createdAt || null,
+  updatedAt: coupon.updatedAt || null,
+});
+
+const buildManagerSummary = (user, store, products, orders) => {
+  const storeProducts = products.filter(
+    (product) => product.storeId === store.storeId
+  );
+  const storeOrders = orders.filter((order) =>
+    orderBelongsToStore(order, store.storeId)
+  );
+
+  return {
+    id: user._id.toString(),
+    name: user.name || '',
+    email: user.email || '',
+    phone: user.phone || '',
+    image: user.image || '',
+    storeId: store.storeId,
+    storeName: store.storeName,
+    explicitlyAssigned: Boolean(String(user.storeId || '').trim()),
+    productCount: storeProducts.length,
+    orderCount: storeOrders.length,
+    revenue: sumOrderRevenue(storeOrders),
+    createdAt: user.createdAt || null,
+  };
+};
 
 const getNumericOrderSuffix = (orderNumber) => {
   const numeric = Number(String(orderNumber || '').replace(/[^0-9]/g, ''));
@@ -416,6 +733,298 @@ app.put('/api/products/:id/image', handleImageUpload, async (req, res) => {
   }
 });
 
+/* ---------- Store manager: products ---------- */
+
+app.get('/api/manager/products', async (req, res) => {
+  try {
+    const auth = await authorizeRole(req.query.managerId, 'manager');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    const store = getAssignedStore(auth.user);
+    const products = await productCollection
+      .find({ storeId: store.storeId })
+      .sort({ createdAt: 1, _id: 1 })
+      .toArray();
+
+    res.json({
+      store,
+      products,
+      categories: PRODUCT_CATEGORIES,
+      lowStockThreshold: LOW_STOCK_THRESHOLD,
+    });
+  } catch (error) {
+    console.error('Manager products error:', error);
+    res.status(500).json({ message: 'Failed to load store products' });
+  }
+});
+
+// Adds a product to the signed-in manager's store (store details come from the user)
+app.post('/api/products', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const auth = await authorizeRole(body.managerId, 'manager');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    const parsed = parseProductPayload(body);
+    if (parsed.error) {
+      return res.status(400).json({ message: parsed.error });
+    }
+
+    const store = getAssignedStore(auth.user);
+    const now = new Date();
+    const product = {
+      ...parsed.values,
+      storeId: store.storeId,
+      storeName: store.storeName,
+      rating: 0,
+      reviewCount: 0,
+      isFeatured: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const result = await productCollection.insertOne(product);
+
+    res.status(201).json({
+      message: 'Product added successfully.',
+      product: { _id: result.insertedId, ...product },
+    });
+  } catch (error) {
+    console.error('Add product error:', error);
+    res.status(500).json({ message: 'Failed to add product. Please try again.' });
+  }
+});
+
+// Updates a product, but only when it belongs to the manager's own store
+app.put('/api/products/:id', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const productId = String(req.params.id || '').trim();
+    const auth = await authorizeRole(body.managerId, 'manager');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    if (!OBJECT_ID_PATTERN.test(productId)) {
+      return res.status(400).json({ message: 'Invalid product id' });
+    }
+
+    const store = getAssignedStore(auth.user);
+    const existing = await productCollection.findOne({
+      _id: new ObjectId(productId),
+    });
+
+    if (!existing || existing.storeId !== store.storeId) {
+      return res.status(404).json({ message: 'Product not found in your store.' });
+    }
+
+    const parsed = parseProductPayload(body);
+    if (parsed.error) {
+      return res.status(400).json({ message: parsed.error });
+    }
+
+    const updatedAt = new Date();
+    const updates = { ...parsed.values, updatedAt };
+
+    await productCollection.updateOne({ _id: existing._id }, { $set: updates });
+
+    res.json({
+      message: 'Product updated successfully.',
+      product: { ...existing, ...updates },
+    });
+  } catch (error) {
+    console.error('Update product error:', error);
+    res
+      .status(500)
+      .json({ message: 'Failed to update product. Please try again.' });
+  }
+});
+
+// Deletes a product from the manager's own store. Past orders keep item snapshots.
+app.delete('/api/products/:id', async (req, res) => {
+  try {
+    const productId = String(req.params.id || '').trim();
+    const managerId = req.body?.managerId ?? req.query.managerId;
+    const auth = await authorizeRole(managerId, 'manager');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    if (!OBJECT_ID_PATTERN.test(productId)) {
+      return res.status(400).json({ message: 'Invalid product id' });
+    }
+
+    const store = getAssignedStore(auth.user);
+    const existing = await productCollection.findOne({
+      _id: new ObjectId(productId),
+    });
+
+    if (!existing || existing.storeId !== store.storeId) {
+      return res.status(404).json({ message: 'Product not found in your store.' });
+    }
+
+    await productCollection.deleteOne({ _id: existing._id });
+
+    res.json({
+      message: `"${existing.name}" was deleted from your store.`,
+      productId,
+    });
+  } catch (error) {
+    console.error('Delete product error:', error);
+    res
+      .status(500)
+      .json({ message: 'Failed to delete product. Please try again.' });
+  }
+});
+
+/* ---------- Store manager: overview + orders ---------- */
+
+app.get('/api/manager/overview', async (req, res) => {
+  try {
+    const auth = await authorizeRole(req.query.managerId, 'manager');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    const store = getAssignedStore(auth.user);
+    const [products, orders] = await Promise.all([
+      productCollection.find({ storeId: store.storeId }).toArray(),
+      ordersCollection
+        .find(storeOrderFilter(store.storeId))
+        .sort({ createdAt: -1 })
+        .toArray(),
+    ]);
+
+    const stockOf = (product) => Number(product.stock) || 0;
+    const stats = {
+      totalProducts: products.length,
+      available: products.filter((product) => stockOf(product) > 0).length,
+      lowStock: products.filter((product) => {
+        const stock = stockOf(product);
+        return stock > 0 && stock <= LOW_STOCK_THRESHOLD;
+      }).length,
+      outOfStock: products.filter((product) => stockOf(product) <= 0).length,
+      totalOrders: orders.length,
+      pendingOrders: orders.filter((order) => order.status === 'Pending').length,
+      completedOrders: orders.filter((order) => order.status === 'Delivered')
+        .length,
+      totalSales: sumOrderRevenue(orders),
+    };
+
+    res.json({
+      store,
+      stats,
+      weeklySales: buildWeeklySales(orders),
+      recentOrders: orders.slice(0, 5),
+      lowStockThreshold: LOW_STOCK_THRESHOLD,
+    });
+  } catch (error) {
+    console.error('Manager overview error:', error);
+    res.status(500).json({ message: 'Failed to load store overview' });
+  }
+});
+
+app.get('/api/manager/orders', async (req, res) => {
+  try {
+    const auth = await authorizeRole(req.query.managerId, 'manager');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    const store = getAssignedStore(auth.user);
+    const orders = await ordersCollection
+      .find(storeOrderFilter(store.storeId))
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.json({ store, orders, statuses: MANAGER_ORDER_STATUSES });
+  } catch (error) {
+    console.error('Manager orders error:', error);
+    res.status(500).json({ message: 'Failed to load store orders' });
+  }
+});
+
+// Updates the fulfilment status of an order that belongs to the manager's store.
+// Active orders can move between Pending, Confirmed, Processing, Ready for
+// Delivery and Out for Delivery, or be marked Delivered / Cancelled. Delivered
+// and Cancelled orders stay locked.
+app.patch('/api/manager/orders/:id/status', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const orderId = String(req.params.id || '').trim();
+    const auth = await authorizeRole(body.managerId, 'manager');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    if (!OBJECT_ID_PATTERN.test(orderId)) {
+      return res.status(400).json({ message: 'Invalid order id' });
+    }
+
+    const nextStatus = String(body.status || '').trim();
+    if (!MANAGER_ORDER_STATUSES.includes(nextStatus)) {
+      return res.status(400).json({
+        message: `Choose a valid order status: ${MANAGER_ORDER_STATUSES.join(', ')}.`,
+      });
+    }
+
+    const store = getAssignedStore(auth.user);
+    const order = await ordersCollection.findOne({
+      _id: new ObjectId(orderId),
+    });
+
+    if (!order || !orderBelongsToStore(order, store.storeId)) {
+      return res.status(404).json({ message: 'Order not found for your store.' });
+    }
+
+    const currentStatus = String(order.status || 'Pending');
+    const allowedNext = MANAGER_STATUS_TRANSITIONS[currentStatus] || [];
+    const orderLabel = order.orderNumber
+      ? `Order ${order.orderNumber}`
+      : 'This order';
+
+    if (currentStatus === nextStatus) {
+      return res.status(400).json({
+        message: `${orderLabel} is already ${currentStatus.toLowerCase()}.`,
+      });
+    }
+
+    if (!allowedNext.includes(nextStatus)) {
+      return res.status(400).json({
+        message:
+          currentStatus === 'Delivered' || currentStatus === 'Cancelled'
+            ? `${orderLabel} is already ${currentStatus.toLowerCase()} and can no longer be updated.`
+            : `${orderLabel} cannot be changed from ${currentStatus} to ${nextStatus}.`,
+      });
+    }
+
+    const now = new Date();
+    const updates = { status: nextStatus, updatedAt: now };
+
+    if (nextStatus === 'Delivered') {
+      updates.deliveredAt = now;
+      updates.cancelledAt = null;
+      updates.cancelReason = null;
+    } else if (nextStatus === 'Cancelled') {
+      updates.cancelledAt = now;
+      updates.cancelReason = 'Cancelled by store manager';
+    }
+
+    const updatedOrder = unwrapFindOneAndUpdate(
+      await ordersCollection.findOneAndUpdate(
+        { _id: order._id, status: order.status, ...storeOrderFilter(store.storeId) },
+        { $set: updates },
+        { returnDocument: 'after' }
+      )
+    );
+
+    if (!updatedOrder) {
+      return res.status(409).json({
+        message: 'This order was just updated somewhere else. Please refresh and try again.',
+      });
+    }
+
+    res.json({
+      message: `${orderLabel} marked as ${nextStatus.toLowerCase()}.`,
+      order: updatedOrder,
+    });
+  } catch (error) {
+    console.error('Update order status error:', error);
+    res
+      .status(500)
+      .json({ message: 'Failed to update order status. Please try again.' });
+  }
+});
+
 /* ---------- Customer overview ---------- */
 
 // Customer dashboard overview (dynamic stats + recent orders via aggregation)
@@ -700,6 +1309,363 @@ app.patch('/api/customers/orders/:id/cancel', async (req, res) => {
   } catch (error) {
     console.error('Cancel customer order error:', error);
     res.status(500).json({ message: 'Failed to cancel order' });
+  }
+});
+
+/* ---------- Admin (other staff) dashboard ---------- */
+
+app.get('/api/admin/overview', async (req, res) => {
+  try {
+    const auth = await authorizeRole(req.query.adminId, 'admin');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    const [products, orders, users, coupons, catalog] = await Promise.all([
+      productCollection.find({}).toArray(),
+      ordersCollection.find({}).sort({ createdAt: -1 }).toArray(),
+      userCollection.find({}).toArray(),
+      couponsCollection.find({}).toArray(),
+      getStoreCatalog(),
+    ]);
+
+    const roleCounts = users.reduce((counts, user) => {
+      const role = normalizeRole(user.role);
+      counts[role] = (counts[role] || 0) + 1;
+      return counts;
+    }, {});
+
+    const stats = {
+      totalRevenue: sumOrderRevenue(orders),
+      totalOrders: orders.length,
+      pendingOrders: orders.filter((order) => order.status === 'Pending').length,
+      completedOrders: orders.filter((order) => order.status === 'Delivered')
+        .length,
+      totalProducts: products.length,
+      totalManagers: roleCounts.manager || 0,
+      totalCustomers: roleCounts.customer || 0,
+      activeCoupons: coupons.filter((coupon) => coupon.active).length,
+    };
+
+    const stores = catalog
+      .map((store) => {
+        const storeProducts = products.filter(
+          (product) => product.storeId === store.storeId
+        );
+        const storeOrders = orders.filter((order) =>
+          orderBelongsToStore(order, store.storeId)
+        );
+
+        return {
+          ...store,
+          productCount: storeProducts.length,
+          orderCount: storeOrders.length,
+          revenue: sumOrderRevenue(storeOrders),
+        };
+      })
+      .sort(
+        (a, b) =>
+          b.revenue - a.revenue ||
+          b.orderCount - a.orderCount ||
+          a.storeName.localeCompare(b.storeName)
+      );
+
+    res.json({
+      stats,
+      weeklySales: buildWeeklySales(orders),
+      stores,
+      recentOrders: orders.slice(0, 5),
+    });
+  } catch (error) {
+    console.error('Admin overview error:', error);
+    res.status(500).json({ message: 'Failed to load admin overview' });
+  }
+});
+
+app.get('/api/admin/managers', async (req, res) => {
+  try {
+    const auth = await authorizeRole(req.query.adminId, 'admin');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    const [users, products, orders, catalog] = await Promise.all([
+      userCollection.find({}).toArray(),
+      productCollection.find({}).toArray(),
+      ordersCollection.find({}).toArray(),
+      getStoreCatalog(),
+    ]);
+
+    const storeMap = new Map(
+      catalog.map((store) => [store.storeId, store.storeName])
+    );
+    const managers = users
+      .filter((user) => normalizeRole(user.role) === 'manager')
+      .map((user) => {
+        const store = getAssignedStore(user);
+        if (!storeMap.has(store.storeId)) {
+          storeMap.set(store.storeId, store.storeName);
+        }
+        return buildManagerSummary(user, store, products, orders);
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    res.json({
+      managers,
+      stores: [...storeMap.entries()]
+        .map(([storeId, storeName]) => ({ storeId, storeName }))
+        .sort((a, b) => a.storeName.localeCompare(b.storeName)),
+    });
+  } catch (error) {
+    console.error('Admin managers error:', error);
+    res.status(500).json({ message: 'Failed to load store managers' });
+  }
+});
+
+app.patch('/api/admin/managers/:id/store', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const managerId = String(req.params.id || '').trim();
+    const auth = await authorizeRole(body.adminId, 'admin');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    if (!OBJECT_ID_PATTERN.test(managerId)) {
+      return res.status(400).json({ message: 'Invalid manager id' });
+    }
+
+    const manager = await findUserById(managerId);
+
+    if (!manager) {
+      return res.status(404).json({ message: 'Manager not found.' });
+    }
+
+    if (normalizeRole(manager.role) !== 'manager') {
+      return res.status(400).json({ message: 'This account is not a store manager.' });
+    }
+
+    const storeId = String(body.storeId || '').trim();
+    const catalog = await getStoreCatalog();
+    const store = catalog.find((item) => item.storeId === storeId);
+
+    if (!store) {
+      return res.status(400).json({ message: 'Please choose a valid store.' });
+    }
+
+    const updatedAt = new Date();
+    await userCollection.updateOne(
+      { _id: manager._id },
+      { $set: { storeId: store.storeId, storeName: store.storeName, updatedAt } }
+    );
+
+    const [products, orders] = await Promise.all([
+      productCollection.find({}).toArray(),
+      ordersCollection.find({}).toArray(),
+    ]);
+    const summary = buildManagerSummary(
+      { ...manager, storeId: store.storeId, storeName: store.storeName, updatedAt },
+      store,
+      products,
+      orders
+    );
+
+    res.json({
+      message: `${manager.name || 'Manager'} is now assigned to ${store.storeName}.`,
+      manager: summary,
+    });
+  } catch (error) {
+    console.error('Assign manager store error:', error);
+    res
+      .status(500)
+      .json({ message: 'Failed to assign store. Please try again.' });
+  }
+});
+
+app.get('/api/admin/coupons', async (req, res) => {
+  try {
+    const auth = await authorizeRole(req.query.adminId, 'admin');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    const coupons = await couponsCollection.find({}).sort({ code: 1 }).toArray();
+    res.json({ coupons: coupons.map(toAdminCoupon) });
+  } catch (error) {
+    console.error('Admin coupons error:', error);
+    res.status(500).json({ message: 'Failed to load coupons' });
+  }
+});
+
+app.post('/api/admin/coupons', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const auth = await authorizeRole(body.adminId, 'admin');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    const code = String(body.code ?? '').trim().toUpperCase();
+    if (!COUPON_CODE_PATTERN.test(code)) {
+      return res.status(400).json({
+        message:
+          'Coupon code must be 3–20 characters using letters, numbers, hyphens or underscores.',
+      });
+    }
+
+    const type = String(body.type ?? '').trim().toLowerCase();
+    if (!['percent', 'fixed'].includes(type)) {
+      return res.status(400).json({ message: 'Coupon type must be percent or fixed.' });
+    }
+
+    const value = Number(body.value);
+    if (!Number.isFinite(value) || value <= 0) {
+      return res.status(400).json({ message: 'Discount value must be greater than 0.' });
+    }
+    if (!hasAtMostTwoDecimals(value)) {
+      return res
+        .status(400)
+        .json({ message: 'Discount value can have at most 2 decimal places.' });
+    }
+    if (type === 'percent' && value > 90) {
+      return res
+        .status(400)
+        .json({ message: 'Percentage discount cannot be more than 90%.' });
+    }
+    if (type === 'fixed' && value > 10000) {
+      return res
+        .status(400)
+        .json({ message: 'Fixed discount cannot be more than $10,000.' });
+    }
+
+    const rawMinOrder = body.minOrder;
+    const minOrder =
+      rawMinOrder === undefined ||
+      rawMinOrder === null ||
+      String(rawMinOrder).trim() === ''
+        ? 0
+        : Number(rawMinOrder);
+
+    if (
+      !Number.isFinite(minOrder) ||
+      minOrder < 0 ||
+      minOrder > 100000 ||
+      !hasAtMostTwoDecimals(minOrder)
+    ) {
+      return res.status(400).json({
+        message: 'Minimum order must be between 0 and 100000 (up to 2 decimals).',
+      });
+    }
+
+    const description = String(body.description ?? '').trim();
+    if (description.length > 120) {
+      return res
+        .status(400)
+        .json({ message: 'Description cannot be longer than 120 characters.' });
+    }
+
+    const duplicate = await couponsCollection.findOne({
+      code: { $in: [code, code.toLowerCase()] },
+    });
+    if (duplicate) {
+      return res
+        .status(409)
+        .json({ message: `A coupon with the code ${code} already exists.` });
+    }
+
+    const now = new Date();
+    const coupon = {
+      code,
+      type,
+      value: roundMoney(value),
+      minOrder: roundMoney(minOrder),
+      description,
+      active: typeof body.active === 'boolean' ? body.active : true,
+      isSample: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const result = await couponsCollection.insertOne(coupon);
+
+    res.status(201).json({
+      message: `Coupon ${code} created successfully.`,
+      coupon: toAdminCoupon({ _id: result.insertedId, ...coupon }),
+    });
+  } catch (error) {
+    console.error('Create coupon error:', error);
+    res.status(500).json({ message: 'Failed to create coupon. Please try again.' });
+  }
+});
+
+app.patch('/api/admin/coupons/:id', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const couponId = String(req.params.id || '').trim();
+    const auth = await authorizeRole(body.adminId, 'admin');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    if (!OBJECT_ID_PATTERN.test(couponId)) {
+      return res.status(400).json({ message: 'Invalid coupon id' });
+    }
+
+    if (typeof body.active !== 'boolean') {
+      return res.status(400).json({ message: 'active must be true or false.' });
+    }
+
+    const updatedCoupon = unwrapFindOneAndUpdate(
+      await couponsCollection.findOneAndUpdate(
+        { _id: new ObjectId(couponId) },
+        { $set: { active: body.active, updatedAt: new Date() } },
+        { returnDocument: 'after' }
+      )
+    );
+
+    if (!updatedCoupon) {
+      return res.status(404).json({ message: 'Coupon not found.' });
+    }
+
+    res.json({
+      message: `Coupon ${updatedCoupon.code} is now ${updatedCoupon.active ? 'active' : 'inactive'}.`,
+      coupon: toAdminCoupon(updatedCoupon),
+    });
+  } catch (error) {
+    console.error('Toggle coupon error:', error);
+    res.status(500).json({ message: 'Failed to update coupon. Please try again.' });
+  }
+});
+
+app.delete('/api/admin/coupons/:id', async (req, res) => {
+  try {
+    const couponId = String(req.params.id || '').trim();
+    const adminId = req.body?.adminId ?? req.query.adminId;
+    const auth = await authorizeRole(adminId, 'admin');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    if (!OBJECT_ID_PATTERN.test(couponId)) {
+      return res.status(400).json({ message: 'Invalid coupon id' });
+    }
+
+    const coupon = await couponsCollection.findOne({
+      _id: new ObjectId(couponId),
+    });
+
+    if (!coupon) {
+      return res.status(404).json({ message: 'Coupon not found.' });
+    }
+
+    await couponsCollection.deleteOne({ _id: coupon._id });
+
+    res.json({ message: `Coupon ${coupon.code} deleted successfully.` });
+  } catch (error) {
+    console.error('Delete coupon error:', error);
+    res.status(500).json({ message: 'Failed to delete coupon. Please try again.' });
+  }
+});
+
+app.get('/api/admin/transactions', async (req, res) => {
+  try {
+    const auth = await authorizeRole(req.query.adminId, 'admin');
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    const transactions = await transactionsCollection
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.json({ transactions });
+  } catch (error) {
+    console.error('Admin transactions error:', error);
+    res.status(500).json({ message: 'Failed to load transactions' });
   }
 });
 

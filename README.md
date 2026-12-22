@@ -13,6 +13,7 @@ hosted checkout** with Cash on Delivery as a fallback.
 - MongoDB Node.js driver 7 (`greenbasket-database`)
 - Multer + imgbb for image uploads
 - dotenv for configuration
+- `jose` for verifying the HS256 JWT session tokens minted by the frontend
 - SSLCommerz hosted checkout (sandbox and live) over HTTPS
 
 ## Getting started
@@ -46,8 +47,57 @@ npm run seed:orders
 | `SSLCOMMERZ_STORE_PASS` | For online payment | SSLCommerz store password. **Backend only** - never sent to the browser or stored in the database. |
 | `SSLCOMMERZ_STORE_IS_LIVE` | No | `false` (default) uses `https://sandbox.sslcommerz.com`; `true` uses `https://securepay.sslcommerz.com`. |
 | `API_BASE_URL` | Optional | Public HTTPS origin of this API used to build the callback/IPN URLs. Needed when the API sits behind a tunnel or proxy; otherwise the request host is used. |
+| `JWT_SECRET` | Yes | Shared secret used to verify the `Authorization: Bearer <jwt>` tokens minted by the frontend (`/api/auth/token`). Must be the exact same value as `JWT_SECRET` in `green-basket/.env`. |
 
 The real `.env` is git-ignored. Commit only `.env.example`.
+
+## Authentication (JWT session verification + roles)
+
+Every protected API route verifies a signed JWT session token sent by the frontend as
+`Authorization: Bearer <token>`. Client-supplied ids (`userId`, `managerId`, `adminId`
+in the query string or body) are **never** trusted; the caller's identity always comes
+from the verified token.
+
+How a request is authenticated (`requireAuth` / `authenticateRequest` in `index.js`):
+
+1. The Next.js frontend keeps the Better Auth session in an httpOnly cookie and calls
+   `GET /api/auth/token` on its own origin. That route verifies the Better Auth
+   session and signs a 15-minute HS256 JWT with `sub` (user id), `sid` (session id),
+   `role`, `email`, `name`, issuer `green-basket` and audience `green-basket-api`
+   using the shared `JWT_SECRET`.
+2. This API verifies the token with `jose` (`jwtVerify`): signature, `HS256`
+   algorithm, issuer, audience and expiry. Missing, malformed, tampered, forged or
+   expired tokens get `401`.
+3. `sub` and `sid` must be present and valid. The backend loads the Better Auth
+   `session` row (`sid`), checks it exists, has not expired and belongs to `sub`, then
+   loads the user from the `user` collection.
+4. Deactivated accounts (`active: false` or `disabled: true`) are rejected with `403`
+   (their sessions are also deleted when an admin deactivates them).
+5. The signed `role` claim must still equal the user's role in MongoDB. If the role
+   changed, the request gets `401` ("Your account permissions have changed. Please
+   sign in again.") so the frontend mints a new token.
+6. `requireRole(...roles)` then checks the **database role** loaded in step 3 and
+   returns `403` when the caller's role is not allowed on that route.
+
+Role rules:
+
+| Route group | Required JWT role |
+| --- | --- |
+| `GET /api/admin/*`, `PATCH /api/admin/*`, `POST/PUT/DELETE /api/admin/*` | `admin` |
+| `GET /api/manager/*`, `PATCH /api/manager/orders/:id/status` | `manager` |
+| `POST /api/products`, `PUT /api/products/:id`, `DELETE /api/products/:id` | `manager` (own store only) |
+| `PUT /api/products/:id/image` | `admin` or `manager` (managers: own store only) |
+| `GET /api/customers/overview`, `GET /api/customers/orders`, `GET /api/customers/orders/:id`, `PATCH /api/customers/orders/:id/cancel` | `customer` |
+| `POST /api/coupons/validate`, `POST /api/payments/initiate`, `POST /api/payments/reconcile` | `customer` |
+| `GET/PUT /api/customers/profile` | any signed-in role (customer, manager or admin) |
+| `POST /api/uploads/image` | `purpose=profile` is allowed without a token (used by sign-up before an account exists); `purpose=product` requires `admin` or `manager`; other purposes require any signed-in user. An invalid token is always rejected. |
+| Public | `GET /`, `GET /products`, `GET /api/payments/config`, SSLCommerz `POST`/`GET` callbacks under `/api/payments/*` |
+
+On the frontend, `src/proxy.js` protects the private pages (`/dashboard/*`,
+`/shop/:id`) and sends guests straight to `/sign-in?redirect=<path + query>`; after
+login the user returns to that exact page when it is allowed for their role (otherwise
+to their role dashboard). Every protected browser request carries the JWT and the
+backend rejects any request without a valid one.
 
 ## Payment flow (SSLCommerz hosted checkout)
 
@@ -60,8 +110,10 @@ Delivery**. Any other `paymentMethod` value is rejected with `400` by
 1. The checkout page calls `GET /api/payments/config` to learn whether online payment
    is configured and whether it runs in sandbox or live mode.
 2. On submit, the page calls `POST /api/payments/initiate` with the customer details,
-   cart items, optional coupon code and payment method. The backend re-validates the
-   customer, items, stock, coupon and totals - prices are never trusted from the client.
+   cart items, optional coupon code and payment method. The customer identity comes
+   from the verified JWT (`req.authUser`), never from the request body. The backend
+   re-validates the customer, items, stock, coupon and totals - prices are never
+   trusted from the client.
 3. For **SSLCommerz** the backend first opens a hosted-checkout session
    (`POST {base}/gwprocess/v4/api.php`) with:
    - `tran_id` - the generated transaction id, unique per order
@@ -171,10 +223,10 @@ When testing locally, expose the API with a public HTTPS tunnel and set
 
 ### 4. Real-time reconciliation
 
-`POST /api/payments/reconcile` with `{ userId, orderId, txn }` lets the result page
+`POST /api/payments/reconcile` with `{ orderId, txn }` lets the result page
 check a pending online payment in real time:
 
-- It is scoped to the order owner (`userId` + `orderId` + `transactionId`, SSLCommerz
+- It is scoped to the authenticated customer (JWT `sub` + `orderId` + `transactionId`, SSLCommerz
   orders only) and is read-mostly: it asks SSLCommerz for the transaction state
   (`merchantTransIDvalidationAPI.php`), and only changes the order when the gateway
   reports `VALID` / `VALIDATED`. The `val_id` from the gateway is then verified again
@@ -270,14 +322,18 @@ own within a few seconds.
 
 ## API overview
 
-| Area | Endpoints |
-| --- | --- |
-| Payments | `GET /api/payments/config`, `POST /api/payments/initiate`, `POST /api/payments/success\|fail\|cancel`, `POST /api/payments/ipn`, `POST /api/payments/reconcile`, `GET /api/payments/success\|fail\|cancel` |
-| Coupons | `POST /api/coupons/validate` |
-| Customer | `GET /api/customers/overview`, `GET/PUT /api/customers/profile`, `GET /api/customers/orders`, `GET /api/customers/orders/:id`, `PATCH /api/customers/orders/:id/cancel` |
-| Store manager | `GET /api/manager/overview`, `GET /api/manager/products`, `GET /api/manager/orders`, `PATCH /api/manager/orders/:id/status`, `POST/PUT/DELETE /api/products` |
-| Admin | `GET /api/admin/overview`, users, managers, stores, products, orders, transactions and coupons management endpoints under `/api/admin/*` |
-| Uploads | `POST /api/uploads/image`, `PUT /api/products/:id/image` |
+| Area | Endpoints | Auth |
+| --- | --- | --- |
+| Auth | `GET /api/auth/token` (served by the Next.js frontend) mints the short-lived JWT for the current Better Auth session | Better Auth session cookie |
+| Payments | `GET /api/payments/config`, `POST /api/payments/success\|fail\|cancel`, `POST /api/payments/ipn`, `GET /api/payments/success\|fail\|cancel` | Public (gateway callbacks are verified server-side) |
+| Payments (customer actions) | `POST /api/payments/initiate`, `POST /api/payments/reconcile` | Customer JWT (identity taken from the token) |
+| Coupons | `POST /api/coupons/validate` | Customer JWT |
+| Customer | `GET /api/customers/overview`, `GET /api/customers/orders`, `GET /api/customers/orders/:id`, `PATCH /api/customers/orders/:id/cancel` | Customer JWT |
+| Profile | `GET/PUT /api/customers/profile` | Any signed-in role JWT |
+| Store manager | `GET /api/manager/overview`, `GET /api/manager/products`, `GET /api/manager/orders`, `PATCH /api/manager/orders/:id/status`, `POST/PUT/DELETE /api/products` | Manager JWT (products limited to the manager's own store) |
+| Admin | `GET /api/admin/overview`, users, managers, stores, products, orders, transactions and coupons management endpoints under `/api/admin/*` | Admin JWT |
+| Uploads | `POST /api/uploads/image` (profile uploads allowed for guests during sign-up; product uploads need admin/manager JWT), `PUT /api/products/:id/image` (admin or manager JWT) | See Authentication section |
+| Storefront | `GET /`, `GET /products` | Public |
 
 Order statuses used by the manager dashboard: **Pending, Confirmed, Processing, Ready
 for Delivery, Out for Delivery, Delivered, Cancelled**.
@@ -294,6 +350,11 @@ green-basket-server/
 
 ## Security notes
 
+- Every protected API call requires a valid, short-lived HS256 JWT minted from a live
+  Better Auth session. Tokens are verified for signature, issuer, audience and expiry,
+  then checked against the session row, the active user account and the user's real
+  role in MongoDB. Browser-supplied ids (`userId`, `managerId`, `adminId`) are ignored,
+  and role changes or deactivated accounts invalidate existing tokens/sessions.
 - Store credentials live only in the git-ignored `.env` on this server.
 - Payment success always requires server-side validation with SSLCommerz; callback
   fields such as `status`, `amount` or `currency` from the browser POST are not trusted.

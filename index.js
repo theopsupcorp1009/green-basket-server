@@ -4,6 +4,7 @@ import multer from 'multer'
 import 'dotenv/config'
 import { randomBytes } from 'node:crypto';
 import { MongoClient, ObjectId } from 'mongodb';
+import { jwtVerify } from 'jose';
 
 const app = express();
 app.use(cors());
@@ -18,6 +19,17 @@ const CLIENT_URL = (process.env.CLIENT_URL || 'http://localhost:3000').replace(/
 const DELIVERY_FEE = 2.99;
 const FREE_DELIVERY_THRESHOLD = 35;
 const PAYMENT_METHODS = ['SSLCommerz', 'Cash on Delivery'];
+
+// Session-token settings shared with the Next.js frontend (green-basket).
+// The frontend signs short-lived HS256 JWTs after Better Auth verifies the
+// session; every protected API route verifies that token here.
+const JWT_ISSUER = 'green-basket';
+const JWT_AUDIENCE = 'green-basket-api';
+const JWT_ALGORITHM = 'HS256';
+const JWT_SECRET = String(process.env.JWT_SECRET || '').trim();
+const JWT_SECRET_KEY = JWT_SECRET
+  ? new TextEncoder().encode(JWT_SECRET)
+  : null;
 
 const OBJECT_ID_PATTERN = /^[a-f\d]{24}$/i;
 const PHONE_PATTERN = /^[+\d][\d\s\-()]{6,19}$/;
@@ -163,7 +175,8 @@ const unwrapFindOneAndUpdate = (result) => {
   return result;
 };
 
-// BetterAuth stores user _id as an ObjectId, while orders keep userId as a string
+// Better Auth stores the user and session _id values as ObjectIds, but older
+// rows may use plain strings, so both shapes are checked.
 const findUserById = async (userId) => {
   const id = typeof userId === 'string' ? userId.trim() : '';
 
@@ -175,6 +188,19 @@ const findUserById = async (userId) => {
   }
 
   return userCollection.findOne({ _id: id });
+};
+
+const findSessionById = async (sessionId) => {
+  const id = typeof sessionId === 'string' ? sessionId.trim() : '';
+
+  if (!id) return null;
+
+  if (OBJECT_ID_PATTERN.test(id)) {
+    const session = await sessionCollection.findOne({ _id: new ObjectId(id) });
+    if (session) return session;
+  }
+
+  return sessionCollection.findOne({ _id: id });
 };
 
 const normalizeRole = (role) => {
@@ -221,17 +247,99 @@ const toProfile = (user) => {
   };
 };
 
-// Confirms the caller exists and holds the required role for staff endpoints.
-// Returns { user } on success or { error: { status, message } } on failure.
-const authorizeRole = async (userId, role) => {
-  const id = String(userId || '').trim();
-  const idLabel = role === 'admin' ? 'adminId' : 'managerId';
+const sendAuthError = (res, error) =>
+  res.status(error.status).json({ message: error.message });
 
-  if (!id) {
-    return { error: { status: 400, message: `${idLabel} is required` } };
+// Reads the "Authorization: Bearer <jwt>" header from the request.
+const readBearerToken = (req) => {
+  const header = String(req.headers?.authorization || '').trim();
+
+  if (!header) return null;
+
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : '';
+};
+
+// Verifies the JWT signature, issuer, audience, expiry, the matching Better Auth
+// session and the user's real role in the database. Client-supplied user ids
+// are never trusted anywhere on the API.
+const authenticateRequest = async (req, { optional = false } = {}) => {
+  const token = readBearerToken(req);
+
+  if (token === null) {
+    return optional
+      ? { user: null }
+      : { error: { status: 401, message: 'Please sign in to continue.' } };
   }
 
-  const user = await findUserById(id);
+  if (!token) {
+    return {
+      error: { status: 401, message: 'Invalid session token. Please sign in again.' },
+    };
+  }
+
+  if (!JWT_SECRET_KEY) {
+    console.error('JWT_SECRET is missing from the server environment.');
+    return {
+      error: {
+        status: 500,
+        message: 'Authentication is not configured on the server.',
+      },
+    };
+  }
+
+  let payload;
+
+  try {
+    ({ payload } = await jwtVerify(token, JWT_SECRET_KEY, {
+      issuer: JWT_ISSUER,
+      audience: JWT_AUDIENCE,
+      algorithms: [JWT_ALGORITHM],
+    }));
+  } catch (error) {
+    const expired = error?.code === 'ERR_JWT_EXPIRED';
+
+    return {
+      error: {
+        status: 401,
+        message: expired
+          ? 'Your session has expired. Please sign in again.'
+          : 'Invalid session token. Please sign in again.',
+      },
+    };
+  }
+
+  const userId = typeof payload.sub === 'string' ? payload.sub.trim() : '';
+  const sessionId = typeof payload.sid === 'string' ? payload.sid.trim() : '';
+
+  if (!userId || !sessionId || !OBJECT_ID_PATTERN.test(userId)) {
+    return {
+      error: { status: 401, message: 'Invalid session token. Please sign in again.' },
+    };
+  }
+
+  const [user, session] = await Promise.all([
+    findUserById(userId),
+    findSessionById(sessionId),
+  ]);
+
+  const sessionExpiresAt = session?.expiresAt
+    ? new Date(session.expiresAt).getTime()
+    : 0;
+
+  if (
+    !session ||
+    String(session.userId || '') !== userId ||
+    !Number.isFinite(sessionExpiresAt) ||
+    sessionExpiresAt <= Date.now()
+  ) {
+    return {
+      error: {
+        status: 401,
+        message: 'Your session has expired. Please sign in again.',
+      },
+    };
+  }
 
   if (!user) {
     return {
@@ -242,33 +350,65 @@ const authorizeRole = async (userId, role) => {
     };
   }
 
-  if (normalizeRole(user.role) !== role) {
-    return {
-      error: {
-        status: 403,
-        message:
-          role === 'admin'
-            ? 'Only admins can perform this action.'
-            : 'Only store managers can perform this action.',
-      },
-    };
-  }
-
   if (!isUserActive(user)) {
     return { error: { status: 403, message: INACTIVE_ACCOUNT_MESSAGE } };
+  }
+
+  // The signed role claim must still match the role stored in the database.
+  if (normalizeRole(payload.role) !== normalizeRole(user.role)) {
+    return {
+      error: {
+        status: 401,
+        message: 'Your account permissions have changed. Please sign in again.',
+      },
+    };
   }
 
   return { user };
 };
 
-// Returns an auth-style error for deactivated accounts, or null when allowed.
-const getInactiveUserError = (user) =>
-  user && !isUserActive(user)
-    ? { status: 403, message: INACTIVE_ACCOUNT_MESSAGE }
-    : null;
+// Express middleware: requires a valid JWT session and attaches req.authUser.
+const requireAuth = async (req, res, next) => {
+  try {
+    const auth = await authenticateRequest(req);
 
-const sendAuthError = (res, error) =>
-  res.status(error.status).json({ message: error.message });
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    req.authUser = auth.user;
+    next();
+  } catch (error) {
+    console.error('Session verification error:', error?.message || error);
+    res
+      .status(401)
+      .json({ message: 'Your session could not be verified. Please sign in again.' });
+  }
+};
+
+// Express middleware: must run after requireAuth. Verifies the real database
+// role loaded by requireAuth, never a role sent by the browser.
+const requireRole = (...allowedRoles) => (req, res, next) => {
+  if (!req.authUser) {
+    return res.status(401).json({ message: 'Please sign in to continue.' });
+  }
+
+  const role = normalizeRole(req.authUser.role);
+
+  if (!allowedRoles.includes(role)) {
+    let message = 'You do not have permission to perform this action.';
+
+    if (allowedRoles.length === 1 && allowedRoles[0] === 'admin') {
+      message = 'Only admins can perform this action.';
+    } else if (allowedRoles.length === 1 && allowedRoles[0] === 'manager') {
+      message = 'Only store managers can perform this action.';
+    } else if (allowedRoles.length === 1 && allowedRoles[0] === 'customer') {
+      message = 'Only customers can perform this action.';
+    }
+
+    return res.status(403).json({ message });
+  }
+
+  next();
+};
 
 // Stores live in their own collection so admins can add, rename, deactivate and
 // delete them. Every helper that needs the list of stores reads from here.
@@ -961,9 +1101,32 @@ app.get('/products', async (req, res) => {
 
 // Uploads one image file (multipart field "image") to imgbb and returns its URL.
 // Used for profile pictures and product images so the browser never sees the API key.
+// Sign-up needs to upload a profile photo before an account exists, so a
+// profile upload is allowed without a token. Product images require a signed-in
+// admin or store manager, and any invalid token that is sent is rejected.
 app.post('/api/uploads/image', handleImageUpload, async (req, res) => {
   try {
-    const image = await processImageUpload(req.file, req.body?.purpose);
+    const purpose = toUploadPurpose(req.body?.purpose);
+    const auth = await authenticateRequest(req, { optional: true });
+    if (auth.error) return sendAuthError(res, auth.error);
+
+    const user = auth.user;
+    const role = user ? normalizeRole(user.role) : '';
+
+    if (purpose === 'product') {
+      if (!user) {
+        return res.status(401).json({ message: 'Please sign in to continue.' });
+      }
+      if (!['admin', 'manager'].includes(role)) {
+        return res
+          .status(403)
+          .json({ message: 'Only admins and store managers can upload product images.' });
+      }
+    } else if (purpose !== 'profile' && !user) {
+      return res.status(401).json({ message: 'Please sign in to continue.' });
+    }
+
+    const image = await processImageUpload(req.file, purpose);
     res.status(201).json({ message: 'Image uploaded successfully.', ...image });
   } catch (error) {
     sendUploadError(res, error, 'Image upload failed. Please try again.');
@@ -971,48 +1134,59 @@ app.post('/api/uploads/image', handleImageUpload, async (req, res) => {
 });
 
 // Replaces a product's image with a freshly uploaded file (stored on imgbb)
-app.put('/api/products/:id/image', handleImageUpload, async (req, res) => {
-  try {
-    const productId = String(req.params.id || '').trim();
+app.put(
+  '/api/products/:id/image',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  handleImageUpload,
+  async (req, res) => {
+    try {
+      const productId = String(req.params.id || '').trim();
 
-    if (!OBJECT_ID_PATTERN.test(productId)) {
-      return res.status(400).json({ message: 'Invalid product id' });
+      if (!OBJECT_ID_PATTERN.test(productId)) {
+        return res.status(400).json({ message: 'Invalid product id' });
+      }
+
+      const product = await productCollection.findOne({
+        _id: new ObjectId(productId),
+      });
+
+      if (!product) {
+        return res.status(404).json({ message: 'Product not found' });
+      }
+
+      // Managers can only replace images for products in their own store
+      if (
+        normalizeRole(req.authUser.role) === 'manager' &&
+        product.storeId !== getAssignedStore(req.authUser).storeId
+      ) {
+        return res.status(404).json({ message: 'Product not found in your store.' });
+      }
+
+      const image = await processImageUpload(req.file, 'product');
+      const updatedAt = new Date();
+
+      await productCollection.updateOne(
+        { _id: product._id },
+        { $set: { image: image.url, updatedAt } }
+      );
+
+      res.json({
+        message: 'Product image updated successfully.',
+        product: { ...product, image: image.url, updatedAt },
+        image,
+      });
+    } catch (error) {
+      sendUploadError(res, error, 'Failed to update product image.');
     }
-
-    const product = await productCollection.findOne({
-      _id: new ObjectId(productId),
-    });
-
-    if (!product) {
-      return res.status(404).json({ message: 'Product not found' });
-    }
-
-    const image = await processImageUpload(req.file, 'product');
-    const updatedAt = new Date();
-
-    await productCollection.updateOne(
-      { _id: product._id },
-      { $set: { image: image.url, updatedAt } }
-    );
-
-    res.json({
-      message: 'Product image updated successfully.',
-      product: { ...product, image: image.url, updatedAt },
-      image,
-    });
-  } catch (error) {
-    sendUploadError(res, error, 'Failed to update product image.');
   }
-});
+);
 
 /* ---------- Store manager: products ---------- */
 
-app.get('/api/manager/products', async (req, res) => {
+app.get('/api/manager/products', requireAuth, requireRole('manager'), async (req, res) => {
   try {
-    const auth = await authorizeRole(req.query.managerId, 'manager');
-    if (auth.error) return sendAuthError(res, auth.error);
-
-    const store = getAssignedStore(auth.user);
+    const store = getAssignedStore(req.authUser);
     const products = await productCollection
       .find({ storeId: store.storeId })
       .sort({ createdAt: 1, _id: 1 })
@@ -1031,18 +1205,15 @@ app.get('/api/manager/products', async (req, res) => {
 });
 
 // Adds a product to the signed-in manager's store (store details come from the user)
-app.post('/api/products', async (req, res) => {
+app.post('/api/products', requireAuth, requireRole('manager'), async (req, res) => {
   try {
     const body = req.body || {};
-    const auth = await authorizeRole(body.managerId, 'manager');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     const parsed = parseProductPayload(body);
     if (parsed.error) {
       return res.status(400).json({ message: parsed.error });
     }
 
-    const store = getAssignedStore(auth.user);
+    const store = getAssignedStore(req.authUser);
     const now = new Date();
     const product = {
       ...parsed.values,
@@ -1067,18 +1238,15 @@ app.post('/api/products', async (req, res) => {
 });
 
 // Updates a product, but only when it belongs to the manager's own store
-app.put('/api/products/:id', async (req, res) => {
+app.put('/api/products/:id', requireAuth, requireRole('manager'), async (req, res) => {
   try {
     const body = req.body || {};
     const productId = String(req.params.id || '').trim();
-    const auth = await authorizeRole(body.managerId, 'manager');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     if (!OBJECT_ID_PATTERN.test(productId)) {
       return res.status(400).json({ message: 'Invalid product id' });
     }
 
-    const store = getAssignedStore(auth.user);
+    const store = getAssignedStore(req.authUser);
     const existing = await productCollection.findOne({
       _id: new ObjectId(productId),
     });
@@ -1110,18 +1278,14 @@ app.put('/api/products/:id', async (req, res) => {
 });
 
 // Deletes a product from the manager's own store. Past orders keep item snapshots.
-app.delete('/api/products/:id', async (req, res) => {
+app.delete('/api/products/:id', requireAuth, requireRole('manager'), async (req, res) => {
   try {
     const productId = String(req.params.id || '').trim();
-    const managerId = req.body?.managerId ?? req.query.managerId;
-    const auth = await authorizeRole(managerId, 'manager');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     if (!OBJECT_ID_PATTERN.test(productId)) {
       return res.status(400).json({ message: 'Invalid product id' });
     }
 
-    const store = getAssignedStore(auth.user);
+    const store = getAssignedStore(req.authUser);
     const existing = await productCollection.findOne({
       _id: new ObjectId(productId),
     });
@@ -1146,12 +1310,9 @@ app.delete('/api/products/:id', async (req, res) => {
 
 /* ---------- Store manager: overview + orders ---------- */
 
-app.get('/api/manager/overview', async (req, res) => {
+app.get('/api/manager/overview', requireAuth, requireRole('manager'), async (req, res) => {
   try {
-    const auth = await authorizeRole(req.query.managerId, 'manager');
-    if (auth.error) return sendAuthError(res, auth.error);
-
-    const store = getAssignedStore(auth.user);
+    const store = getAssignedStore(req.authUser);
     const [products, orders] = await Promise.all([
       productCollection.find({ storeId: store.storeId }).toArray(),
       ordersCollection
@@ -1189,12 +1350,9 @@ app.get('/api/manager/overview', async (req, res) => {
   }
 });
 
-app.get('/api/manager/orders', async (req, res) => {
+app.get('/api/manager/orders', requireAuth, requireRole('manager'), async (req, res) => {
   try {
-    const auth = await authorizeRole(req.query.managerId, 'manager');
-    if (auth.error) return sendAuthError(res, auth.error);
-
-    const store = getAssignedStore(auth.user);
+    const store = getAssignedStore(req.authUser);
     const orders = await ordersCollection
       .find(storeOrderFilter(store.storeId))
       .sort({ createdAt: -1 })
@@ -1211,13 +1369,10 @@ app.get('/api/manager/orders', async (req, res) => {
 // Active orders can move between Pending, Confirmed, Processing, Ready for
 // Delivery and Out for Delivery, or be marked Delivered / Cancelled. Delivered
 // and Cancelled orders stay locked.
-app.patch('/api/manager/orders/:id/status', async (req, res) => {
+app.patch('/api/manager/orders/:id/status', requireAuth, requireRole('manager'), async (req, res) => {
   try {
     const body = req.body || {};
     const orderId = String(req.params.id || '').trim();
-    const auth = await authorizeRole(body.managerId, 'manager');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     if (!OBJECT_ID_PATTERN.test(orderId)) {
       return res.status(400).json({ message: 'Invalid order id' });
     }
@@ -1229,7 +1384,7 @@ app.patch('/api/manager/orders/:id/status', async (req, res) => {
       });
     }
 
-    const store = getAssignedStore(auth.user);
+    const store = getAssignedStore(req.authUser);
     const order = await ordersCollection.findOne({
       _id: new ObjectId(orderId),
     });
@@ -1351,17 +1506,9 @@ app.patch('/api/manager/orders/:id/status', async (req, res) => {
 /* ---------- Customer overview ---------- */
 
 // Customer dashboard overview (dynamic stats + recent orders via aggregation)
-app.get('/api/customers/overview', async (req, res) => {
+app.get('/api/customers/overview', requireAuth, requireRole('customer'), async (req, res) => {
   try {
-    const userId = String(req.query.userId || '').trim();
-
-    if (!userId) {
-      return res.status(400).json({ message: 'userId is required' });
-    }
-
-    const inactiveError = getInactiveUserError(await findUserById(userId));
-    if (inactiveError) return sendAuthError(res, inactiveError);
-
+    const userId = req.authUser._id.toString();
     const match = { userId };
 
     const [statsResult, recentOrders] = await Promise.all([
@@ -1436,47 +1583,19 @@ app.get('/api/customers/overview', async (req, res) => {
 
 /* ---------- Customer profile ---------- */
 
-app.get('/api/customers/profile', async (req, res) => {
+app.get('/api/customers/profile', requireAuth, async (req, res) => {
   try {
-    const userId = String(req.query.userId || '').trim();
-
-    if (!userId) {
-      return res.status(400).json({ message: 'userId is required' });
-    }
-
-    const user = await findUserById(userId);
-
-    if (!user) {
-      return res.status(404).json({ message: 'Customer profile not found' });
-    }
-
-    const inactiveError = getInactiveUserError(user);
-    if (inactiveError) return sendAuthError(res, inactiveError);
-
-    res.json({ profile: toProfile(user) });
+    res.json({ profile: toProfile(req.authUser) });
   } catch (error) {
     console.error('Customer profile error:', error);
     res.status(500).json({ message: 'Failed to load customer profile' });
   }
 });
 
-app.put('/api/customers/profile', async (req, res) => {
+app.put('/api/customers/profile', requireAuth, async (req, res) => {
   try {
     const body = req.body || {};
-    const userId = String(body.userId || '').trim();
-
-    if (!userId) {
-      return res.status(400).json({ message: 'userId is required' });
-    }
-
-    const user = await findUserById(userId);
-
-    if (!user) {
-      return res.status(404).json({ message: 'Customer profile not found' });
-    }
-
-    const inactiveError = getInactiveUserError(user);
-    if (inactiveError) return sendAuthError(res, inactiveError);
+    const user = req.authUser;
 
     const name = String(body.name ?? '').trim();
     const phone = String(body.phone ?? '').trim();
@@ -1540,16 +1659,9 @@ app.put('/api/customers/profile', async (req, res) => {
 
 /* ---------- Customer orders ---------- */
 
-app.get('/api/customers/orders', async (req, res) => {
+app.get('/api/customers/orders', requireAuth, requireRole('customer'), async (req, res) => {
   try {
-    const userId = String(req.query.userId || '').trim();
-
-    if (!userId) {
-      return res.status(400).json({ message: 'userId is required' });
-    }
-
-    const inactiveError = getInactiveUserError(await findUserById(userId));
-    if (inactiveError) return sendAuthError(res, inactiveError);
+    const userId = req.authUser._id.toString();
 
     const orders = await ordersCollection
       .find({ userId })
@@ -1563,17 +1675,10 @@ app.get('/api/customers/orders', async (req, res) => {
   }
 });
 
-app.get('/api/customers/orders/:id', async (req, res) => {
+app.get('/api/customers/orders/:id', requireAuth, requireRole('customer'), async (req, res) => {
   try {
-    const userId = String(req.query.userId || '').trim();
+    const userId = req.authUser._id.toString();
     const orderId = String(req.params.id || '').trim();
-
-    if (!userId) {
-      return res.status(400).json({ message: 'userId is required' });
-    }
-
-    const inactiveError = getInactiveUserError(await findUserById(userId));
-    if (inactiveError) return sendAuthError(res, inactiveError);
 
     if (!OBJECT_ID_PATTERN.test(orderId)) {
       return res.status(400).json({ message: 'Invalid order id' });
@@ -1596,17 +1701,10 @@ app.get('/api/customers/orders/:id', async (req, res) => {
 });
 
 // Customers may only cancel orders that are still Pending
-app.patch('/api/customers/orders/:id/cancel', async (req, res) => {
+app.patch('/api/customers/orders/:id/cancel', requireAuth, requireRole('customer'), async (req, res) => {
   try {
-    const userId = String(req.body?.userId || '').trim();
+    const userId = req.authUser._id.toString();
     const orderId = String(req.params.id || '').trim();
-
-    if (!userId) {
-      return res.status(400).json({ message: 'userId is required' });
-    }
-
-    const inactiveError = getInactiveUserError(await findUserById(userId));
-    if (inactiveError) return sendAuthError(res, inactiveError);
 
     if (!OBJECT_ID_PATTERN.test(orderId)) {
       return res.status(400).json({ message: 'Invalid order id' });
@@ -1726,11 +1824,8 @@ app.patch('/api/customers/orders/:id/cancel', async (req, res) => {
 
 /* ---------- Admin (other staff) dashboard ---------- */
 
-app.get('/api/admin/overview', async (req, res) => {
+app.get('/api/admin/overview', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const auth = await authorizeRole(req.query.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     const [products, orders, users, coupons, catalog] = await Promise.all([
       productCollection.find({}).toArray(),
       ordersCollection.find({}).sort({ createdAt: -1 }).toArray(),
@@ -1796,11 +1891,8 @@ app.get('/api/admin/overview', async (req, res) => {
   }
 });
 
-app.get('/api/admin/managers', async (req, res) => {
+app.get('/api/admin/managers', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const auth = await authorizeRole(req.query.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     const [users, products, orders, catalog] = await Promise.all([
       userCollection.find({}).toArray(),
       productCollection.find({}).toArray(),
@@ -1836,13 +1928,10 @@ app.get('/api/admin/managers', async (req, res) => {
   }
 });
 
-app.patch('/api/admin/managers/:id/store', async (req, res) => {
+app.patch('/api/admin/managers/:id/store', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const body = req.body || {};
     const managerId = String(req.params.id || '').trim();
-    const auth = await authorizeRole(body.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     if (!OBJECT_ID_PATTERN.test(managerId)) {
       return res.status(400).json({ message: 'Invalid manager id' });
     }
@@ -1902,11 +1991,8 @@ app.patch('/api/admin/managers/:id/store', async (req, res) => {
 
 /* ---------- Admin: users (all roles) ---------- */
 
-app.get('/api/admin/users', async (req, res) => {
+app.get('/api/admin/users', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const auth = await authorizeRole(req.query.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     const [users, orders] = await Promise.all([
       userCollection.find({}).toArray(),
       ordersCollection.find({}).toArray(),
@@ -1967,13 +2053,10 @@ app.get('/api/admin/users', async (req, res) => {
 
 // Activates or deactivates any user. Deactivated users are signed out right
 // away, cannot sign back in, and are rejected by the customer/staff APIs.
-app.patch('/api/admin/users/:id/status', async (req, res) => {
+app.patch('/api/admin/users/:id/status', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const body = req.body || {};
     const targetId = String(req.params.id || '').trim();
-    const auth = await authorizeRole(body.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     if (!OBJECT_ID_PATTERN.test(targetId)) {
       return res.status(400).json({ message: 'Invalid user id' });
     }
@@ -1989,7 +2072,7 @@ app.patch('/api/admin/users/:id/status', async (req, res) => {
     }
 
     const targetRole = normalizeRole(target.role);
-    const isSelf = target._id.toString() === auth.user._id.toString();
+    const isSelf = target._id.toString() === req.authUser._id.toString();
 
     if (!body.active && isSelf) {
       return res
@@ -2083,11 +2166,8 @@ const buildStoreSummary = (store, { products, orders, users }) => {
   };
 };
 
-app.get('/api/admin/stores', async (req, res) => {
+app.get('/api/admin/stores', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const auth = await authorizeRole(req.query.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     const [stores, products, orders, users] = await Promise.all([
       storesCollection.find({}).toArray(),
       productCollection.find({}).toArray(),
@@ -2115,12 +2195,9 @@ app.get('/api/admin/stores', async (req, res) => {
   }
 });
 
-app.post('/api/admin/stores', async (req, res) => {
+app.post('/api/admin/stores', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const body = req.body || {};
-    const auth = await authorizeRole(body.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     const parsed = parseStorePayload(body);
     if (parsed.error) {
       return res.status(400).json({ message: parsed.error });
@@ -2162,13 +2239,10 @@ app.post('/api/admin/stores', async (req, res) => {
   }
 });
 
-app.patch('/api/admin/stores/:storeId', async (req, res) => {
+app.patch('/api/admin/stores/:storeId', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const body = req.body || {};
     const storeId = String(req.params.storeId || '').trim();
-    const auth = await authorizeRole(body.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     const store = await findStoreById(storeId);
     if (!store) {
       return res.status(404).json({ message: 'Store not found.' });
@@ -2245,12 +2319,9 @@ app.patch('/api/admin/stores/:storeId', async (req, res) => {
   }
 });
 
-app.delete('/api/admin/stores/:storeId', async (req, res) => {
+app.delete('/api/admin/stores/:storeId', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const storeId = String(req.params.storeId || '').trim();
-    const adminId = req.body?.adminId ?? req.query.adminId;
-    const auth = await authorizeRole(adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
 
     if (storeId === DEFAULT_STORE.storeId) {
       return res
@@ -2309,11 +2380,8 @@ app.delete('/api/admin/stores/:storeId', async (req, res) => {
 
 /* ---------- Admin: products (all stores) ---------- */
 
-app.get('/api/admin/products', async (req, res) => {
+app.get('/api/admin/products', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const auth = await authorizeRole(req.query.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     const [products, stores] = await Promise.all([
       productCollection.find({}).sort({ createdAt: -1, _id: -1 }).toArray(),
       getStoreCatalog(),
@@ -2332,12 +2400,9 @@ app.get('/api/admin/products', async (req, res) => {
 });
 
 // Adds a product to whichever store the admin picks
-app.post('/api/admin/products', async (req, res) => {
+app.post('/api/admin/products', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const body = req.body || {};
-    const auth = await authorizeRole(body.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     const store = await findStoreById(body.storeId);
     if (!store) {
       return res.status(400).json({ message: 'Please choose a valid store.' });
@@ -2379,13 +2444,10 @@ app.post('/api/admin/products', async (req, res) => {
 });
 
 // Updates any product and optionally moves it to another store
-app.put('/api/admin/products/:id', async (req, res) => {
+app.put('/api/admin/products/:id', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const body = req.body || {};
     const productId = String(req.params.id || '').trim();
-    const auth = await authorizeRole(body.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     if (!OBJECT_ID_PATTERN.test(productId)) {
       return res.status(400).json({ message: 'Invalid product id' });
     }
@@ -2444,12 +2506,9 @@ app.put('/api/admin/products/:id', async (req, res) => {
 });
 
 // Deletes any product. Past orders keep their saved item snapshots.
-app.delete('/api/admin/products/:id', async (req, res) => {
+app.delete('/api/admin/products/:id', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const productId = String(req.params.id || '').trim();
-    const adminId = req.body?.adminId ?? req.query.adminId;
-    const auth = await authorizeRole(adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
 
     if (!OBJECT_ID_PATTERN.test(productId)) {
       return res.status(400).json({ message: 'Invalid product id' });
@@ -2477,11 +2536,8 @@ app.delete('/api/admin/products/:id', async (req, res) => {
   }
 });
 
-app.get('/api/admin/coupons', async (req, res) => {
+app.get('/api/admin/coupons', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const auth = await authorizeRole(req.query.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     const coupons = await couponsCollection.find({}).sort({ code: 1 }).toArray();
     res.json({ coupons: coupons.map(toAdminCoupon) });
   } catch (error) {
@@ -2490,12 +2546,9 @@ app.get('/api/admin/coupons', async (req, res) => {
   }
 });
 
-app.post('/api/admin/coupons', async (req, res) => {
+app.post('/api/admin/coupons', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const body = req.body || {};
-    const auth = await authorizeRole(body.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     const code = String(body.code ?? '').trim().toUpperCase();
     if (!COUPON_CODE_PATTERN.test(code)) {
       return res.status(400).json({
@@ -2634,13 +2687,10 @@ app.post('/api/admin/coupons', async (req, res) => {
   }
 });
 
-app.patch('/api/admin/coupons/:id', async (req, res) => {
+app.patch('/api/admin/coupons/:id', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const body = req.body || {};
     const couponId = String(req.params.id || '').trim();
-    const auth = await authorizeRole(body.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     if (!OBJECT_ID_PATTERN.test(couponId)) {
       return res.status(400).json({ message: 'Invalid coupon id' });
     }
@@ -2673,12 +2723,9 @@ app.patch('/api/admin/coupons/:id', async (req, res) => {
   }
 });
 
-app.delete('/api/admin/coupons/:id', async (req, res) => {
+app.delete('/api/admin/coupons/:id', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const couponId = String(req.params.id || '').trim();
-    const adminId = req.body?.adminId ?? req.query.adminId;
-    const auth = await authorizeRole(adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
 
     if (!OBJECT_ID_PATTERN.test(couponId)) {
       return res.status(400).json({ message: 'Invalid coupon id' });
@@ -2702,11 +2749,8 @@ app.delete('/api/admin/coupons/:id', async (req, res) => {
 });
 
 // Every order across all stores (newest first) for the admin Manage Orders page.
-app.get('/api/admin/orders', async (req, res) => {
+app.get('/api/admin/orders', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const auth = await authorizeRole(req.query.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     const orders = await ordersCollection
       .find({})
       .sort({ createdAt: -1 })
@@ -2719,11 +2763,8 @@ app.get('/api/admin/orders', async (req, res) => {
   }
 });
 
-app.get('/api/admin/transactions', async (req, res) => {
+app.get('/api/admin/transactions', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const auth = await authorizeRole(req.query.adminId, 'admin');
-    if (auth.error) return sendAuthError(res, auth.error);
-
     const transactions = await transactionsCollection
       .find({})
       .sort({ createdAt: -1 })
@@ -2738,7 +2779,7 @@ app.get('/api/admin/transactions', async (req, res) => {
 
 /* ---------- Coupons ---------- */
 
-app.post('/api/coupons/validate', async (req, res) => {
+app.post('/api/coupons/validate', requireAuth, requireRole('customer'), async (req, res) => {
   try {
     const body = req.body || {};
     const code = String(body.code || '').trim().toUpperCase();
@@ -3496,21 +3537,11 @@ app.get('/api/payments/config', (req, res) => {
   });
 });
 
-app.post('/api/payments/initiate', async (req, res) => {
+app.post('/api/payments/initiate', requireAuth, requireRole('customer'), async (req, res) => {
   try {
     const body = req.body || {};
-    const userId = String(body.userId || '').trim();
-    const user = await findUserById(userId);
-
-    if (!user) {
-      return res
-        .status(404)
-        .json({ message: 'Customer account not found. Please sign in again.' });
-    }
-
-    if (!isUserActive(user)) {
-      return res.status(403).json({ message: INACTIVE_ACCOUNT_MESSAGE });
-    }
+    // The customer is taken from the verified JWT session, never from the body.
+    const user = req.authUser;
 
     const customerName = String(body.customerName || '').trim();
     if (customerName.length < 2 || customerName.length > 80) {
@@ -4101,17 +4132,17 @@ app.post('/api/payments/ipn', async (req, res) => {
 // the gateway confirms a validated payment (the same validator checks as the
 // success callback). It can never mark an order paid on its own and is scoped
 // to the order's owner.
-app.post('/api/payments/reconcile', async (req, res) => {
+app.post('/api/payments/reconcile', requireAuth, requireRole('customer'), async (req, res) => {
   try {
     const body = req.body || {};
-    const userId = String(body.userId || '').trim();
+    const userId = req.authUser._id.toString();
     const orderId = String(body.orderId || '').trim();
     const txn = normalizePaymentText(body.txn || body.transactionId);
 
-    if (!userId || !OBJECT_ID_PATTERN.test(orderId) || !txn) {
+    if (!OBJECT_ID_PATTERN.test(orderId) || !txn) {
       return res
         .status(400)
-        .json({ message: 'userId, orderId and txn are required.' });
+        .json({ message: 'orderId and txn are required.' });
     }
 
     const order = await ordersCollection.findOne({

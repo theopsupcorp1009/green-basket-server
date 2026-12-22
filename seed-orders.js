@@ -60,7 +60,7 @@ const orderTemplates = [
   {
     status: "Cancelled",
     paymentStatus: "Failed",
-    paymentMethod: "Stripe",
+    paymentMethod: "SSLCommerz",
     paymentOutcome: "fail",
     callbackRoute: "/fail",
     cancelReason: "Payment failed",

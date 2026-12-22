@@ -3533,14 +3533,9 @@ app.post('/api/payments/initiate', async (req, res) => {
       });
     }
 
+    // Online payment is SSLCommerz only; the other supported method is Cash on
+    // Delivery. Anything else (including retired gateways) is rejected.
     const paymentMethod = String(body.paymentMethod || '').trim();
-    if (paymentMethod === 'Stripe') {
-      return res.status(400).json({
-        message:
-          'Stripe checkout is not available. Please pay with SSLCommerz or Cash on Delivery.',
-      });
-    }
-
     if (!PAYMENT_METHODS.includes(paymentMethod)) {
       return res
         .status(400)

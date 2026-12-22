@@ -51,9 +51,9 @@ The real `.env` is git-ignored. Commit only `.env.example`.
 
 ## Payment flow (SSLCommerz hosted checkout)
 
-Checkout supports two methods: **SSLCommerz** and **Cash on Delivery**. Stripe is no
-longer selectable (legacy seeded orders that mention it are display-only, and
-`POST /api/payments/initiate` rejects `paymentMethod: "Stripe"` with `400`).
+Checkout supports two methods: **SSLCommerz** (the only online gateway) and **Cash on
+Delivery**. Any other `paymentMethod` value is rejected with `400` by
+`POST /api/payments/initiate`.
 
 ### 1. Checkout
 

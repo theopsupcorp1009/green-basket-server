@@ -84,7 +84,9 @@ While waiting for the shopper to pay:
 
 The order and transaction also store safe gateway metadata under `paymentGateway`
 (`provider`, `mode`, `amount`, `currency`, `initiatedAt`, `gatewayPageUrl`). No
-credentials or gateway session keys are stored.
+credentials or gateway session keys are stored. Every state change also records the
+verification source (`validationSource`) and the last gateway check
+(`lastCheckedAt` / `lastGatewayStatus`) so each row keeps a full audit trail.
 
 ### 2. Browser callbacks
 
@@ -118,44 +120,81 @@ Outcomes:
 | Validated success | `Confirmed` | `Paid` (sets `paidAt`) | `"success"` | `Paid` |
 | Failed payment / invalid validation | `Cancelled` | `Failed` | `"fail"` | `Failed` |
 | Cancelled on the gateway page | `Cancelled` | `Unpaid` | `"cancel"` | `Unpaid` |
-| Validation service unreachable | unchanged (`Pending`) | `Unpaid` | stays `"pending"` | stays `Pending` |
+| Validation / gateway service unreachable | unchanged (`Pending`) | `Unpaid` | stays `"pending"` | stays `Pending` |
 
-- A forged or mismatched success callback marks the order `Cancelled` / `Failed` with
-  a `paymentGateway.validationReason` and can never mark it `Paid`.
+- **A validated payment always wins.** Only a `VALID` / `VALIDATED` validator response
+  with a matching `tran_id`, amount and currency can move an order to `Paid`. If the
+  shopper really did pay after an earlier forged or premature fail/cancel was stored,
+  the validated success upgrades that order back to `Confirmed` / `Paid`, clears
+  `cancelledAt` / `cancelReason` and the stale failure metadata. Once an order is
+  `Paid`, no fail, cancel, forged or replayed callback can ever downgrade it.
+- A forged or mismatched success callback marks a pending order `Cancelled` / `Failed`
+  with a `paymentGateway.validationReason` and can never mark it `Paid`.
 - When the validator cannot be reached, the order stays `pending`; the result page
-  shows **Payment Pending** with a **Refresh Status** button, and a later callback or
-  IPN can still finalise it.
-- `fail` and `cancel` callbacks only apply to an order that is still `pending`, so a
-  late fail/cancel can never downgrade a paid order.
-- Finalisation uses an atomic `paymentOutcome: "pending"` filter, so repeated or
-  concurrent callbacks and IPNs are idempotent and the **first** outcome wins.
-- A coupon's `usedCount` is incremented exactly once, when the first validated success
-  is saved.
+  shows **Payment Pending** and keeps checking, and a later callback, IPN or status
+  refresh finalises it.
+- **`fail_url` and `cancel_url` are verified too.** Before applying a fail / cancel
+  callback the handler asks SSLCommerz for the real transaction state
+  (`GET {base}/validator/api/merchantTransIDvalidationAPI.php`):
+  - if the gateway reports `VALID` / `VALIDATED`, the payment is validated through the
+    validator API and the order is resolved as a **success** instead;
+  - if the gateway is unreachable, nothing is changed - the order stays `pending` for
+    the IPN or the result page's status refresh to settle;
+  - only when the gateway confirms the transaction was not paid is the fail / cancel
+    outcome applied (and only while the order is still `pending`).
+- Finalisation uses atomic filters (`paymentOutcome: "pending"` for failures,
+  `paymentStatus: { $ne: "Paid" }` for validated success), so repeated or concurrent
+  callbacks and IPNs are idempotent.
+- A coupon's `usedCount` is incremented exactly once, when the first update actually
+  moves an order to `Paid`; failed, cancelled or pending attempts never consume a coupon.
 
 ### 3. IPN (server-to-server)
 
 `POST /api/payments/ipn` receives SSLCommerz's Instant Payment Notification. It uses
-the same validation and finalisation logic as the success callback (source recorded
+the same validation and finalisation logic as the browser callbacks (source recorded
 as `"ipn"`):
 
-- `status=VALID` with a `val_id` goes through the validator API, exactly like the
-  browser callback.
-- `status=FAILED` / `CANCELLED` finalise a still-pending order as failed / cancelled.
-- Unknown transactions and already-finalised orders are acknowledged and ignored.
+- Any notification carrying a `val_id` goes through the validator API, exactly like
+  the browser success callback.
+- `status=FAILED` / `CANCELLED` (or any notification without a `val_id`) is
+  cross-checked against the gateway transaction-query API first: a gateway-confirmed
+  payment is validated and resolved as success, an unreachable gateway returns
+  `503 RETRY` so SSLCommerz retries and the order stays `pending`, and only a
+  gateway-confirmed unpaid transaction is finalised as failed / cancelled.
+- Unknown transactions and already-paid orders are acknowledged and ignored.
 - Returns `200 OK` (`text/plain`) once the notification has been handled, or
-  `503 RETRY` if the validation service is temporarily unreachable so SSLCommerz can
-  retry.
+  `503 RETRY` when the validation / gateway service is temporarily unreachable so
+  SSLCommerz can retry.
 
 When testing locally, expose the API with a public HTTPS tunnel and set
 `API_BASE_URL=https://<your-tunnel>` so SSLCommerz can reach the callback and IPN URLs.
 
-### 4. Read-only status lookups
+### 4. Real-time reconciliation
+
+`POST /api/payments/reconcile` with `{ userId, orderId, txn }` lets the result page
+check a pending online payment in real time:
+
+- It is scoped to the order owner (`userId` + `orderId` + `transactionId`, SSLCommerz
+  orders only) and is read-mostly: it asks SSLCommerz for the transaction state
+  (`merchantTransIDvalidationAPI.php`), and only changes the order when the gateway
+  reports `VALID` / `VALIDATED`. The `val_id` from the gateway is then verified again
+  through the validator API (same checks as the success callback).
+- If the order is already `Paid` it returns the saved order with `checked: false`
+  without calling SSLCommerz.
+- It never fails or cancels a pending order; anything other than a validated payment
+  leaves the stored state untouched and simply reports `gatewayStatus`.
+- Response: `{ order, gatewayStatus, checked }`. The frontend polls it every ~4 seconds
+  while the saved order is `pending`, so the result page switches to **Payment
+  Successful** in real time even if the browser callback never reached this server
+  (for example on a local machine without a public IPN tunnel).
+
+### 5. Read-only status lookups
 
 `GET /api/payments/success`, `GET /api/payments/fail` and `GET /api/payments/cancel`
 never change payment state. They look up the order by `tran_id` / `txn` and redirect
 to the result page with the already-stored outcome (or `fail` when no order matches).
 
-### 5. Cash on Delivery
+### 6. Cash on Delivery
 
 Cash on Delivery skips the gateway entirely: the order and transaction are saved right
 away with `status: "Pending"`, `paymentStatus: "Unpaid"`, `paymentOutcome: "success"`,
@@ -163,13 +202,36 @@ the coupon (if any) is counted immediately, and the response redirects straight 
 result page with `&method=cod`. The cart is cleared only when the result page reports
 success; failed and cancelled SSLCommerz attempts leave the cart untouched.
 
+### 7. Payment-aware order updates
+
+Online payments cannot be bypassed through the dashboards either:
+
+- **Store manager** (`PATCH /api/manager/orders/:id/status`): an unpaid SSLCommerz
+  order can only be cancelled - any attempt to move it to `Confirmed`, `Processing`,
+  `Ready for Delivery`, `Out for Delivery` or `Delivered` returns `400` (`"... hasn't
+  been paid yet. Only paid SSLCommerz orders can be moved to ..."`). Cancelling an
+  unpaid online order also marks the order and transaction `paymentStatus: "Unpaid"`,
+  `paymentOutcome: "cancel"` (and never cancels one that was paid in the meantime).
+  Cash on Delivery orders follow the normal status flow.
+- **Customer** (`PATCH /api/customers/orders/:id/cancel`): for an online order that is
+  not yet confirmed paid, the backend checks the real gateway state first. If the
+  payment has already been received it returns `409` ("Payment has already been
+  received for this order, so it is confirmed and can no longer be cancelled.").
+  Otherwise cancelling sets the order and transaction to `Cancelled` / `Unpaid` /
+  `paymentOutcome: "cancel"`. A later validated payment can still upgrade the order to
+  `Paid` if the shopper actually completed the payment.
+
 ### Result page
 
 The frontend result page (`/dashboard/customer/checkout/result`) reads the saved order
 from the API and displays the final state: outcome title, order status badge, payment
 status badge, transaction id, gateway transaction id (`bankTranId`), card type, paid
-time, gateway message for failures, and the order summary. On success the cart is
-cleared; on pending the shopper can refresh the status.
+time, gateway message for failures, and the order summary. The URL `status` parameter
+is never used to decide the outcome - only the saved order's `paymentOutcome` is. On
+success the cart is cleared. While an SSLCommerz order is `pending`, the page polls
+`POST /api/payments/reconcile` automatically (and on tab focus) and the **Refresh
+Status** button triggers the same check immediately; the page updates to the final
+outcome as soon as SSLCommerz confirms it.
 
 ## SSLCommerz configuration
 
@@ -196,18 +258,21 @@ SSLCOMMERZ_STORE_IS_LIVE=false
    - CVC: `111`
 4. On the OTP page enter `123456`:
    - **Success** completes the payment and posts to `/api/payments/success`.
-   - **Failed** posts to `/api/payments/fail` and the order is cancelled as `Failed`.
+   - **Failed** posts to `/api/payments/fail`; the order is cancelled as `Failed` and
+     the coupon is not consumed.
 
 Expected result after **Success**: the result page shows **Payment Successful!** with
 status `Confirmed` / `Paid`, the gateway transaction id and card type, the cart badge
 drops to 0, and the order appears as `Paid` in the customer orders page, admin
-transactions page and admin overview.
+transactions page and admin overview. If you leave the result page open while paying
+in another tab, it switches from **Payment Pending** to **Payment Successful** on its
+own within a few seconds.
 
 ## API overview
 
 | Area | Endpoints |
 | --- | --- |
-| Payments | `GET /api/payments/config`, `POST /api/payments/initiate`, `POST /api/payments/success\|fail\|cancel`, `POST /api/payments/ipn`, `GET /api/payments/success\|fail\|cancel` |
+| Payments | `GET /api/payments/config`, `POST /api/payments/initiate`, `POST /api/payments/success\|fail\|cancel`, `POST /api/payments/ipn`, `POST /api/payments/reconcile`, `GET /api/payments/success\|fail\|cancel` |
 | Coupons | `POST /api/coupons/validate` |
 | Customer | `GET /api/customers/overview`, `GET/PUT /api/customers/profile`, `GET /api/customers/orders`, `GET /api/customers/orders/:id`, `PATCH /api/customers/orders/:id/cancel` |
 | Store manager | `GET /api/manager/overview`, `GET /api/manager/products`, `GET /api/manager/orders`, `PATCH /api/manager/orders/:id/status`, `POST/PUT/DELETE /api/products` |
@@ -233,5 +298,11 @@ green-basket-server/
 - Payment success always requires server-side validation with SSLCommerz; callback
   fields such as `status`, `amount` or `currency` from the browser POST are not trusted.
 - Forged, mismatched or late callbacks and IPNs cannot mark an order paid or overwrite
-  a finalised outcome.
-- `GET` payment endpoints are read-only and cannot change state.
+  a finalised outcome. Only a validated payment can mark an order `Paid`, and the
+  order owner / store manager dashboards cannot advance or cancel a paid order out of
+  the payment records or fulfil an unpaid online order.
+- `GET` payment endpoints are read-only and cannot change state; `POST
+  /api/payments/reconcile` can only upgrade an order to `Paid` after the same
+  gateway validation as a success callback.
+- No secret, gateway session key or store password is ever returned by an API
+  response or written to logs.

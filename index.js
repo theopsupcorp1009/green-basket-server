@@ -101,6 +101,7 @@ const SSLCOMMERZ_CONFIGURED = Boolean(SSLCOMMERZ_STORE_ID && SSLCOMMERZ_STORE_PA
 const SSLCOMMERZ_BASE_URL = `https://${SSLCOMMERZ_IS_LIVE ? 'securepay' : 'sandbox'}.sslcommerz.com`;
 const SSLCOMMERZ_INIT_URL = `${SSLCOMMERZ_BASE_URL}/gwprocess/v4/api.php`;
 const SSLCOMMERZ_VALIDATE_URL = `${SSLCOMMERZ_BASE_URL}/validator/api/validationserverAPI.php`;
+const SSLCOMMERZ_QUERY_URL = `${SSLCOMMERZ_BASE_URL}/validator/api/merchantTransIDvalidationAPI.php`;
 const SSLCOMMERZ_TIMEOUT_MS = 20000;
 const SSLCOMMERZ_CURRENCY = 'USD';
 
@@ -1258,6 +1259,20 @@ app.patch('/api/manager/orders/:id/status', async (req, res) => {
       });
     }
 
+    // Online payments must be paid before fulfilment starts. An unpaid
+    // SSLCommerz order can only stay Pending or be Cancelled - a manager can
+    // never move it to Confirmed / Processing / Delivered without a validated
+    // payment, so the payment step cannot be bypassed from the dashboard.
+    const isOnlinePayment =
+      String(order.paymentMethod || '').trim() === 'SSLCommerz';
+    const isPaidOnline = isOnlinePayment && order.paymentStatus === 'Paid';
+
+    if (isOnlinePayment && !isPaidOnline && nextStatus !== 'Cancelled') {
+      return res.status(400).json({
+        message: `${orderLabel} hasn't been paid yet. Only paid SSLCommerz orders can be moved to ${nextStatus}.`,
+      });
+    }
+
     const now = new Date();
     const updates = { status: nextStatus, updatedAt: now };
 
@@ -1268,11 +1283,30 @@ app.patch('/api/manager/orders/:id/status', async (req, res) => {
     } else if (nextStatus === 'Cancelled') {
       updates.cancelledAt = now;
       updates.cancelReason = 'Cancelled by store manager';
+
+      if (isOnlinePayment && !isPaidOnline) {
+        // Unpaid online order: record the payment as cancelled as well so the
+        // order and its transaction row stay consistent. If the shopper really
+        // did pay, the validated success callback can still upgrade it to Paid.
+        updates.paymentStatus = 'Unpaid';
+        updates.paymentOutcome = 'cancel';
+      }
+    }
+
+    const updateFilter = {
+      _id: order._id,
+      status: order.status,
+      ...storeOrderFilter(store.storeId),
+    };
+
+    if (isOnlinePayment && !isPaidOnline && nextStatus === 'Cancelled') {
+      // Never cancel an order that was paid in the meantime
+      updateFilter.paymentStatus = { $ne: 'Paid' };
     }
 
     const updatedOrder = unwrapFindOneAndUpdate(
       await ordersCollection.findOneAndUpdate(
-        { _id: order._id, status: order.status, ...storeOrderFilter(store.storeId) },
+        updateFilter,
         { $set: updates },
         { returnDocument: 'after' }
       )
@@ -1282,6 +1316,24 @@ app.patch('/api/manager/orders/:id/status', async (req, res) => {
       return res.status(409).json({
         message: 'This order was just updated somewhere else. Please refresh and try again.',
       });
+    }
+
+    if (
+      isOnlinePayment &&
+      !isPaidOnline &&
+      nextStatus === 'Cancelled' &&
+      order.transactionId
+    ) {
+      await transactionsCollection.updateOne(
+        { transactionId: order.transactionId, orderId },
+        {
+          $set: {
+            paymentStatus: 'Unpaid',
+            paymentOutcome: 'cancel',
+            updatedAt: now,
+          },
+        }
+      );
     }
 
     res.json({
@@ -1575,19 +1627,90 @@ app.patch('/api/customers/orders/:id/cancel', async (req, res) => {
       });
     }
 
-    const now = new Date();
+    // Online payments: check the real gateway state first. If the shopper has
+    // already paid, the order is confirmed and can no longer be cancelled.
+    const isOnlinePayment =
+      String(order.paymentMethod || '').trim() === 'SSLCommerz';
+    let cancelPendingOnline = false;
 
-    await ordersCollection.updateOne(
-      { _id: order._id, status: 'Pending' },
-      {
-        $set: {
-          status: 'Cancelled',
-          cancelledAt: now,
-          cancelReason: 'Cancelled by customer',
-          updatedAt: now,
-        },
+    if (isOnlinePayment && order.paymentOutcome !== 'success') {
+      const sync = await syncSslCommerzPayment(order, {
+        source: 'cancel-check',
+      });
+
+      if (sync.outcome === 'success') {
+        return res.status(409).json({
+          message:
+            'Payment has already been received for this order, so it is confirmed and can no longer be cancelled.',
+        });
       }
+
+      const latest = await ordersCollection.findOne({
+        _id: order._id,
+        userId,
+      });
+
+      if (!latest || latest.status !== 'Pending') {
+        return res.status(409).json({
+          message: `Only pending orders can be cancelled. This order is already ${String(latest?.status || 'processed').toLowerCase()}.`,
+        });
+      }
+
+      if (
+        latest.paymentStatus === 'Paid' ||
+        latest.paymentOutcome === 'success'
+      ) {
+        return res.status(409).json({
+          message:
+            'Payment has already been received for this order, so it is confirmed and can no longer be cancelled.',
+        });
+      }
+
+      cancelPendingOnline = latest.paymentOutcome === 'pending';
+    }
+
+    const now = new Date();
+    const cancelFilter = { _id: order._id, userId, status: 'Pending' };
+    const cancelUpdates = {
+      status: 'Cancelled',
+      cancelledAt: now,
+      cancelReason: 'Cancelled by customer',
+      updatedAt: now,
+    };
+
+    if (cancelPendingOnline) {
+      // Unpaid online order: mark the payment as cancelled too so the order
+      // and transaction record stay consistent. If the shopper really did pay,
+      // a later validated payment can still upgrade the order to Paid/Confirmed.
+      cancelFilter.paymentOutcome = 'pending';
+      cancelUpdates.paymentStatus = 'Unpaid';
+      cancelUpdates.paymentOutcome = 'cancel';
+    }
+
+    const cancelResult = await ordersCollection.updateOne(
+      cancelFilter,
+      { $set: cancelUpdates }
     );
+
+    if (!cancelResult.modifiedCount) {
+      return res.status(409).json({
+        message:
+          'This order was just updated somewhere else. Please refresh and try again.',
+      });
+    }
+
+    if (cancelPendingOnline && order.transactionId) {
+      await transactionsCollection.updateOne(
+        { transactionId: order.transactionId, orderId },
+        {
+          $set: {
+            paymentStatus: 'Unpaid',
+            paymentOutcome: 'cancel',
+            updatedAt: now,
+          },
+        }
+      );
+    }
 
     const updatedOrder = await ordersCollection.findOne({ _id: order._id });
 
@@ -2909,9 +3032,73 @@ const validateSslCommerzPayment = async ({ valId, order }) => {
   };
 };
 
-// Moves a pending order + its transaction to their final payment state. The
-// atomic filter on paymentOutcome:'pending' means only the first callback wins,
-// so repeated callbacks/IPNs are idempotent and a coupon is only counted once.
+// Looks up the real transaction state at SSLCommerz by our transaction id
+// (merchantTransIDvalidationAPI). Never logs the URL because it contains the
+// store password. Returns { reachable, gatewayStatus, paid, valId, ... }.
+const querySslCommerzTransaction = async (tranId) => {
+  const txn = normalizePaymentText(tranId);
+
+  if (!txn) {
+    return { reachable: true, gatewayStatus: 'UNKNOWN', paid: false, valId: '' };
+  }
+
+  const url = new URL(SSLCOMMERZ_QUERY_URL);
+  url.searchParams.set('tran_id', txn);
+  url.searchParams.set('store_id', SSLCOMMERZ_STORE_ID);
+  url.searchParams.set('store_passwd', SSLCOMMERZ_STORE_PASS);
+  url.searchParams.set('format', 'json');
+  url.searchParams.set('v', '1');
+
+  const result = await callSslCommerz(url.toString(), { method: 'GET' });
+
+  if (!result.reachable || !result.data || result.status >= 500) {
+    return { reachable: false, gatewayStatus: '', paid: false, valId: '' };
+  }
+
+  const data = result.data;
+  const gatewayStatus = normalizePaymentText(data.status).toUpperCase();
+
+  return {
+    reachable: true,
+    gatewayStatus: gatewayStatus || 'UNKNOWN',
+    paid: gatewayStatus === 'VALID' || gatewayStatus === 'VALIDATED',
+    failed: gatewayStatus === 'FAILED' || gatewayStatus === 'FAIL',
+    cancelled:
+      gatewayStatus === 'CANCELLED' ||
+      gatewayStatus === 'CANCELED' ||
+      gatewayStatus === 'EXPIRED',
+    notFound: gatewayStatus === 'NO_TRANSACTION_FOUND',
+    valId: normalizePaymentText(data.val_id),
+    amount:
+      data.amount != null && data.amount !== '' && Number.isFinite(Number(data.amount))
+        ? roundMoney(Number(data.amount))
+        : null,
+    currency: normalizePaymentText(data.currency || SSLCOMMERZ_CURRENCY).toUpperCase(),
+    bankTranId: normalizePaymentText(data.bank_tran_id),
+    cardType: normalizePaymentText(data.card_type),
+    cardBrand: normalizePaymentText(data.card_brand || data.card_type),
+    cardIssuer: normalizePaymentText(data.card_issuer),
+    riskLevel:
+      data.risk_level != null && data.risk_level !== ''
+        ? Number(data.risk_level)
+        : null,
+    riskTitle: normalizePaymentText(data.risk_title),
+    storeAmount:
+      data.store_amount != null && data.store_amount !== ''
+        ? Number(data.store_amount)
+        : null,
+    tranDate: normalizePaymentText(data.tran_date),
+  };
+};
+
+// Moves a pending order + its transaction to their final payment state.
+// - success is verified against SSLCommerz before it gets here, so it may be
+//   applied while the order is pending OR after an earlier fail/cancel (if the
+//   shopper really did pay, the validated payment always wins). Once Paid, an
+//   order is never downgraded.
+// - fail / cancel only apply while paymentOutcome is still 'pending'.
+// The atomic filters mean repeated or concurrent callbacks/IPNs are idempotent
+// and a coupon is only counted once.
 const finalizePaymentOutcome = async ({
   orderId,
   txn,
@@ -2935,8 +3122,16 @@ const finalizePaymentOutcome = async ({
     return { order: null, changed: false };
   }
 
-  if (existing.paymentOutcome !== 'pending') {
-    // Already finalised: report the stored outcome, never overwrite it
+  const alreadyPaid =
+    existing.paymentStatus === 'Paid' && existing.paymentOutcome === 'success';
+
+  if (outcome === 'success') {
+    if (alreadyPaid) {
+      // Already paid: report the stored state, never overwrite it
+      return { order: existing, changed: false };
+    }
+  } else if (existing.paymentOutcome !== 'pending') {
+    // Already finalised as paid/failed/cancelled: never downgrade it
     return { order: existing, changed: false };
   }
 
@@ -2948,6 +3143,8 @@ const finalizePaymentOutcome = async ({
         paymentStatus: 'Paid',
         paymentOutcome: 'success',
         paidAt: now,
+        cancelledAt: null,
+        cancelReason: null,
         updatedAt: now,
       },
       transaction: {
@@ -2999,13 +3196,26 @@ const finalizePaymentOutcome = async ({
     finalizedAt: now,
   };
 
+  if (outcome === 'success') {
+    // Drop stale failure markers left over from an earlier rejected callback
+    delete paymentGateway.callbackStatus;
+    delete paymentGateway.gatewayMessage;
+    delete paymentGateway.lastGatewayStatus;
+    delete paymentGateway.pendingValId;
+    delete paymentGateway.validationReason;
+  }
+
+  const filter = {
+    _id: existing._id,
+    transactionId,
+    ...(outcome === 'success'
+      ? { paymentStatus: { $ne: 'Paid' } }
+      : { paymentOutcome: 'pending' }),
+  };
+
   const updatedOrder = unwrapFindOneAndUpdate(
     await ordersCollection.findOneAndUpdate(
-      {
-        _id: existing._id,
-        transactionId,
-        paymentOutcome: 'pending',
-      },
+      filter,
       {
         $set: {
           ...outcomeCopy.order,
@@ -3034,8 +3244,8 @@ const finalizePaymentOutcome = async ({
     }
   );
 
-  // A successful online payment consumes one use of the coupon. This runs
-  // once because only the first callback wins the atomic update above.
+  // A successful payment consumes one use of the coupon. This runs once
+  // because only the first update that moves the order to Paid wins above.
   if (outcome === 'success' && updatedOrder.couponCode) {
     await couponsCollection.updateOne(
       { code: updatedOrder.couponCode },
@@ -3072,9 +3282,9 @@ const resolveSslCommerzSuccess = async ({ order, valId, source }) => {
   const orderId = order._id.toString();
   const txn = order.transactionId;
 
-  if (order.paymentOutcome !== 'pending') {
+  if (order.paymentStatus === 'Paid' && order.paymentOutcome === 'success') {
     return {
-      outcome: order.paymentOutcome || 'fail',
+      outcome: 'success',
       orderId,
       txn,
       alreadyFinalized: true,
@@ -3156,6 +3366,120 @@ const resolveSslCommerzSuccess = async ({ order, valId, source }) => {
     orderId,
     txn,
     reason: validation.reason,
+  };
+};
+
+const pickLookupGatewayDetails = (lookup) => ({
+  bankTranId: lookup.bankTranId || '',
+  cardType: lookup.cardType || '',
+  cardBrand: lookup.cardBrand || '',
+  cardIssuer: lookup.cardIssuer || '',
+  riskLevel: lookup.riskLevel ?? null,
+  riskTitle: lookup.riskTitle || '',
+  storeAmount: lookup.storeAmount ?? null,
+  tranDate: lookup.tranDate || '',
+});
+
+// Reconciles a pending SSLCommerz order with the real gateway state. Only a
+// gateway-confirmed VALID/VALIDATED transaction (checked again through the
+// validator API) can mark the order Paid, so polling or calling this can never
+// be used to bypass payment. Anything else leaves the order as it is and
+// reports the gateway status to the caller.
+const syncSslCommerzPayment = async (
+  order,
+  { source = 'gateway-sync', recordCheck = false } = {}
+) => {
+  const orderId = order._id.toString();
+  const txn = order.transactionId;
+
+  if (order.paymentStatus === 'Paid' && order.paymentOutcome === 'success') {
+    return {
+      outcome: 'success',
+      orderId,
+      txn,
+      gatewayStatus: 'VALID',
+      alreadyPaid: true,
+    };
+  }
+
+  const lookup = await querySslCommerzTransaction(txn);
+
+  if (!lookup.reachable) {
+    return { outcome: 'retry', retryable: true, orderId, txn, gatewayStatus: '' };
+  }
+
+  const gatewayStatus = lookup.gatewayStatus || 'UNKNOWN';
+
+  if (lookup.paid) {
+    const valId = lookup.valId || order.paymentGateway?.pendingValId || '';
+    const amountMismatch =
+      lookup.amount != null &&
+      Math.abs(lookup.amount - roundMoney(order.totalAmount)) > 0.01;
+    const currencyMismatch =
+      Boolean(lookup.currency) &&
+      normalizePaymentText(order.currency || SSLCOMMERZ_CURRENCY).toUpperCase() !==
+        lookup.currency;
+
+    if (amountMismatch || currencyMismatch || !valId) {
+      const reason = !valId
+        ? 'Missing validation id (val_id)'
+        : amountMismatch
+          ? 'Gateway transaction amount does not match the order total'
+          : 'Gateway transaction currency does not match the order currency';
+      const { order: finalized } = await finalizePaymentOutcome({
+        orderId,
+        txn,
+        outcome: 'fail',
+        gateway: {
+          ...pickLookupGatewayDetails(lookup),
+          validationSource: source,
+          validationReason: reason,
+        },
+        cancelReason: 'Payment validation failed',
+      });
+      return {
+        outcome: finalized?.paymentOutcome || 'fail',
+        orderId,
+        txn,
+        gatewayStatus,
+        reason,
+      };
+    }
+
+    const result = await resolveSslCommerzSuccess({ order, valId, source });
+    return { ...result, gatewayStatus };
+  }
+
+  // Gateway says the payment is not completed: keep the order unchanged. On
+  // callback / IPN paths remember when we checked and what the gateway said.
+  if (recordCheck) {
+    const now = new Date();
+    const checkFields = {
+      'paymentGateway.lastCheckedAt': now,
+      'paymentGateway.lastGatewayStatus': gatewayStatus,
+    };
+    await ordersCollection
+      .updateOne(
+        { _id: order._id, paymentStatus: { $ne: 'Paid' } },
+        { $set: checkFields }
+      )
+      .catch(() => {});
+    await transactionsCollection
+      .updateOne(
+        { transactionId: txn, orderId, paymentStatus: { $ne: 'Paid' } },
+        { $set: checkFields }
+      )
+      .catch(() => {});
+  }
+
+  return {
+    outcome: 'not_paid',
+    orderId,
+    txn,
+    gatewayStatus,
+    lookupFailed: Boolean(lookup.failed),
+    lookupCancelled: Boolean(lookup.cancelled),
+    lookupNotFound: Boolean(lookup.notFound),
   };
 };
 
@@ -3556,8 +3880,15 @@ const handleSslCommerzSuccess = async (req, res) => {
   }
 };
 
-// fail_url / cancel_url: only a still-pending order can be marked failed or
-// cancelled, so a late fail callback can never downgrade a paid order.
+// fail_url / cancel_url. Before changing anything the handler checks the real
+// transaction state at SSLCommerz:
+// - if the gateway says the payment was actually made, it validates and
+//   resolves the order as a success instead;
+// - if the gateway cannot be reached, the order stays pending (IPN or the
+//   result page's status refresh will finish it) so an unverified call can
+//   never cancel a payment that is still settling;
+// - only when the gateway confirms no payment was made is the callback's
+//   fail / cancel outcome applied, and only to a still-pending order.
 const handleSslCommerzOutcomeCallback = (outcome) => async (req, res) => {
   const fields = readCallbackFields(req);
   const txn = normalizePaymentText(fields.tran_id || fields.txn);
@@ -3570,6 +3901,47 @@ const handleSslCommerzOutcomeCallback = (outcome) => async (req, res) => {
     }
 
     const orderId = order._id.toString();
+
+    if (order.paymentStatus === 'Paid' && order.paymentOutcome === 'success') {
+      return res.redirect(
+        303,
+        buildResultUrl('success', orderId, order.transactionId)
+      );
+    }
+
+    const sync = await syncSslCommerzPayment(order, {
+      source: `${outcome}-callback`,
+      recordCheck: true,
+    });
+
+    if (sync.outcome === 'success') {
+      return res.redirect(
+        303,
+        buildResultUrl('success', orderId, order.transactionId)
+      );
+    }
+
+    if (sync.outcome === 'fail') {
+      // The gateway said VALID but validation rejected it; already stored as fail
+      return res.redirect(
+        303,
+        buildResultUrl('fail', orderId, order.transactionId)
+      );
+    }
+
+    if (sync.outcome !== 'not_paid') {
+      // Gateway / validator unreachable: keep the order pending for now
+      const latest = await ordersCollection.findOne({ _id: order._id });
+      return res.redirect(
+        303,
+        buildResultUrl(
+          latest?.paymentOutcome || 'pending',
+          orderId,
+          order.transactionId
+        )
+      );
+    }
+
     const callbackAmount = Number(fields.amount);
 
     const { order: finalized } = await finalizePaymentOutcome({
@@ -3577,7 +3949,10 @@ const handleSslCommerzOutcomeCallback = (outcome) => async (req, res) => {
       txn: order.transactionId,
       outcome,
       gateway: {
-        callbackStatus: normalizePaymentText(fields.status).toUpperCase(),
+        callbackStatus:
+          normalizePaymentText(fields.status).toUpperCase() ||
+          sync.gatewayStatus ||
+          '',
         gatewayMessage: normalizePaymentText(
           fields.error ||
             fields.failedreason ||
@@ -3596,6 +3971,7 @@ const handleSslCommerzOutcomeCallback = (outcome) => async (req, res) => {
           fields.currency || SSLCOMMERZ_CURRENCY
         ).toUpperCase(),
         bankTranId: normalizePaymentText(fields.bank_tran_id),
+        gatewayStatus: sync.gatewayStatus || '',
         callbackAt: new Date(),
       },
       cancelReason:
@@ -3618,12 +3994,15 @@ const handleSslCommerzOutcomeCallback = (outcome) => async (req, res) => {
 
 // Server-to-server IPN. Idempotent: responds "OK" once the notification has
 // been handled (or safely ignored), and asks SSLCommerz to retry when the
-// validation service is temporarily unreachable.
+// validation service is temporarily unreachable. Failure / cancel
+// notifications are cross-checked with the gateway state first, and any
+// notification carrying a val_id goes through the validator API.
 app.post('/api/payments/ipn', async (req, res) => {
   const fields = readCallbackFields(req);
   const txn = normalizePaymentText(fields.tran_id);
   const gatewayStatus = normalizePaymentText(fields.status).toUpperCase();
   const sendOk = () => res.status(200).type('text/plain').send('OK');
+  const sendRetry = () => res.status(503).type('text/plain').send('RETRY');
 
   if (!txn) {
     return sendOk();
@@ -3637,11 +4016,63 @@ app.post('/api/payments/ipn', async (req, res) => {
       return sendOk();
     }
 
-    if (order.paymentOutcome !== 'pending') {
+    if (order.paymentStatus === 'Paid' && order.paymentOutcome === 'success') {
       return sendOk();
     }
 
     const orderId = order._id.toString();
+    const isFailureStatus =
+      gatewayStatus === 'FAILED' ||
+      gatewayStatus === 'FAIL' ||
+      gatewayStatus === 'CANCELLED' ||
+      gatewayStatus === 'CANCELED';
+    const valId = normalizePaymentText(fields.val_id);
+
+    if (!isFailureStatus && valId) {
+      const result = await resolveSslCommerzSuccess({
+        order,
+        valId,
+        source: 'ipn',
+      });
+
+      if (result.retryable) {
+        return sendRetry();
+      }
+
+      return sendOk();
+    }
+
+    // Cross-check with the gateway before applying a failure / cancellation or
+    // an IPN that carries no val_id.
+    const sync = await syncSslCommerzPayment(order, {
+      source: 'ipn',
+      recordCheck: true,
+    });
+
+    if (sync.outcome === 'success' || sync.outcome === 'fail') {
+      return sendOk();
+    }
+
+    if (sync.outcome !== 'not_paid') {
+      // Gateway / validator unreachable: ask SSLCommerz to retry later
+      return sendRetry();
+    }
+
+    if (gatewayStatus === 'CANCELLED' || gatewayStatus === 'CANCELED') {
+      await finalizePaymentOutcome({
+        orderId,
+        txn,
+        outcome: 'cancel',
+        gateway: {
+          callbackStatus: gatewayStatus,
+          gatewayMessage: 'Payment cancelled at gateway',
+          gatewayStatus: sync.gatewayStatus || '',
+          ipnAt: new Date(),
+        },
+        cancelReason: 'Payment cancelled',
+      });
+      return sendOk();
+    }
 
     if (gatewayStatus === 'FAILED' || gatewayStatus === 'FAIL') {
       await finalizePaymentOutcome({
@@ -3653,6 +4084,7 @@ app.post('/api/payments/ipn', async (req, res) => {
           gatewayMessage: normalizePaymentText(
             fields.error || fields.failedreason || 'Payment failed at gateway'
           ),
+          gatewayStatus: sync.gatewayStatus || '',
           ipnAt: new Date(),
         },
         cancelReason: 'Payment failed',
@@ -3660,37 +4092,66 @@ app.post('/api/payments/ipn', async (req, res) => {
       return sendOk();
     }
 
-    if (gatewayStatus === 'CANCELLED' || gatewayStatus === 'CANCELED') {
-      await finalizePaymentOutcome({
-        orderId,
-        txn,
-        outcome: 'cancel',
-        gateway: {
-          callbackStatus: gatewayStatus,
-          gatewayMessage: 'Payment cancelled at gateway',
-          ipnAt: new Date(),
-        },
-        cancelReason: 'Payment cancelled',
-      });
-      return sendOk();
-    }
-
-    if (normalizePaymentText(fields.val_id)) {
-      const result = await resolveSslCommerzSuccess({
-        order,
-        valId: fields.val_id,
-        source: 'ipn',
-      });
-
-      if (result.retryable) {
-        return res.status(503).type('text/plain').send('RETRY');
-      }
-    }
-
+    // Other statuses (for example PENDING) without a val_id: keep the order as
+    // it is; the gateway has nothing validated yet.
     return sendOk();
   } catch (error) {
     console.error('SSLCommerz IPN error:', error);
-    return res.status(503).type('text/plain').send('RETRY');
+    return sendRetry();
+  }
+});
+
+// Real-time status reconciliation for the checkout result page. Read-mostly:
+// it asks SSLCommerz for the transaction state and only changes the order when
+// the gateway confirms a validated payment (the same validator checks as the
+// success callback). It can never mark an order paid on its own and is scoped
+// to the order's owner.
+app.post('/api/payments/reconcile', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const userId = String(body.userId || '').trim();
+    const orderId = String(body.orderId || '').trim();
+    const txn = normalizePaymentText(body.txn || body.transactionId);
+
+    if (!userId || !OBJECT_ID_PATTERN.test(orderId) || !txn) {
+      return res
+        .status(400)
+        .json({ message: 'userId, orderId and txn are required.' });
+    }
+
+    const order = await ordersCollection.findOne({
+      _id: new ObjectId(orderId),
+      transactionId: txn,
+      userId,
+      paymentMethod: 'SSLCommerz',
+    });
+
+    if (!order) {
+      return res.status(404).json({ message: 'Order not found.' });
+    }
+
+    if (order.paymentStatus === 'Paid' && order.paymentOutcome === 'success') {
+      return res.json({
+        order,
+        gatewayStatus: 'VALID',
+        checked: false,
+      });
+    }
+
+    const result = await syncSslCommerzPayment(order, {
+      source: 'status-refresh',
+    });
+    const latest =
+      (await ordersCollection.findOne({ _id: order._id })) || order;
+
+    return res.json({
+      order: latest,
+      gatewayStatus: result.gatewayStatus || '',
+      checked: true,
+    });
+  } catch (error) {
+    console.error('Payment reconcile error:', error);
+    res.status(500).json({ message: 'Failed to check payment status.' });
   }
 });
 

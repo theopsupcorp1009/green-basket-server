@@ -8,6 +8,8 @@ import { MongoClient, ObjectId } from 'mongodb';
 const app = express();
 app.use(cors());
 app.use(express.json());
+// SSLCommerz posts its browser callbacks and IPN notifications as form-urlencoded
+app.use(express.urlencoded({ extended: false }));
 
 const port = process.env.PORT || 5000;
 const CLIENT_URL = (process.env.CLIENT_URL || 'http://localhost:3000').replace(/\/+$/, '');
@@ -15,8 +17,7 @@ const CLIENT_URL = (process.env.CLIENT_URL || 'http://localhost:3000').replace(/
 // Storefront pricing rules (keep these in sync with the customer checkout page)
 const DELIVERY_FEE = 2.99;
 const FREE_DELIVERY_THRESHOLD = 35;
-const PAYMENT_METHODS = ['SSLCommerz', 'Stripe', 'Cash on Delivery'];
-const CALLBACK_OUTCOMES = { '/success': 'success', '/fail': 'fail', '/cancel': 'cancel' };
+const PAYMENT_METHODS = ['SSLCommerz', 'Cash on Delivery'];
 
 const OBJECT_ID_PATTERN = /^[a-f\d]{24}$/i;
 const PHONE_PATTERN = /^[+\d][\d\s\-()]{6,19}$/;
@@ -88,6 +89,20 @@ const MAX_IMAGE_MB = 5;
 const MAX_IMAGE_BYTES = MAX_IMAGE_MB * 1024 * 1024;
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 const UPLOAD_PURPOSES = ['profile', 'product', 'general'];
+
+// SSLCommerz hosted checkout. The store credentials stay only in the backend
+// .env file; SSLCOMMERZ_STORE_IS_LIVE=true switches from sandbox to live.
+const SSLCOMMERZ_STORE_ID = String(process.env.SSLCOMMERZ_STORE_ID || '').trim();
+const SSLCOMMERZ_STORE_PASS = String(process.env.SSLCOMMERZ_STORE_PASS || '').trim();
+const SSLCOMMERZ_IS_LIVE = ['true', '1', 'yes'].includes(
+  String(process.env.SSLCOMMERZ_STORE_IS_LIVE || '').trim().toLowerCase()
+);
+const SSLCOMMERZ_CONFIGURED = Boolean(SSLCOMMERZ_STORE_ID && SSLCOMMERZ_STORE_PASS);
+const SSLCOMMERZ_BASE_URL = `https://${SSLCOMMERZ_IS_LIVE ? 'securepay' : 'sandbox'}.sslcommerz.com`;
+const SSLCOMMERZ_INIT_URL = `${SSLCOMMERZ_BASE_URL}/gwprocess/v4/api.php`;
+const SSLCOMMERZ_VALIDATE_URL = `${SSLCOMMERZ_BASE_URL}/validator/api/validationserverAPI.php`;
+const SSLCOMMERZ_TIMEOUT_MS = 20000;
+const SSLCOMMERZ_CURRENCY = 'USD';
 
 const client = new MongoClient(process.env.MONGODB_URL);
 
@@ -2641,7 +2656,521 @@ app.post('/api/coupons/validate', async (req, res) => {
   }
 });
 
-/* ---------- Checkout + simulated payment gateway ---------- */
+/* ---------- SSLCommerz helpers + shared payment finalisation ---------- */
+
+const sslcommerzMode = () => (SSLCOMMERZ_IS_LIVE ? 'live' : 'sandbox');
+
+const normalizePaymentText = (value) => String(value ?? '').trim();
+
+// Splits the free-text delivery address into the billing fields SSLCommerz asks
+// for. City / postcode are only used on the gateway's billing summary screen.
+const splitDeliveryAddress = (deliveryAddress) => {
+  const clean = normalizePaymentText(deliveryAddress).replace(/\s+/g, ' ');
+  const parts = clean
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const postcodeMatch = clean.match(/\b\d{4,6}\b/);
+  const lastPart =
+    parts.length > 1
+      ? parts[parts.length - 1].replace(/\b\d{4,6}\b/, '').trim()
+      : '';
+  const city = (lastPart || 'Dhaka').slice(0, 50);
+
+  return {
+    address: clean.slice(0, 200) || 'N/A',
+    city,
+    state: city,
+    postcode: postcodeMatch ? postcodeMatch[0] : '1000',
+    country: 'Bangladesh',
+  };
+};
+
+// Small wrapper around fetch that never throws and never logs the URL (the
+// validation URL contains the store password).
+const callSslCommerz = async (url, options = {}) => {
+  try {
+    const response = await fetch(url, {
+      ...options,
+      signal: AbortSignal.timeout(SSLCOMMERZ_TIMEOUT_MS),
+    });
+    const text = await response.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    return { reachable: true, ok: response.ok, status: response.status, data };
+  } catch (error) {
+    console.error('SSLCommerz request failed:', error?.name || 'Error');
+    return { reachable: false, ok: false, status: 0, data: null };
+  }
+};
+
+const isSslCommerzGatewayUrl = (value) => {
+  try {
+    const url = new URL(String(value || ''));
+    return (
+      url.protocol === 'https:' &&
+      (url.hostname === 'sslcommerz.com' || url.hostname.endsWith('.sslcommerz.com'))
+    );
+  } catch {
+    return false;
+  }
+};
+
+// Creates a hosted-checkout session on SSLCommerz and returns its page URL
+const createSslCommerzSession = async ({ order, email, itemCount, apiBase }) => {
+  const address = splitDeliveryAddress(order.deliveryAddress);
+  const productName = `GreenBasket groceries (${itemCount} ${
+    itemCount === 1 ? 'item' : 'items'
+  })`;
+  const amount = roundMoney(order.totalAmount).toFixed(2);
+
+  const fields = {
+    store_id: SSLCOMMERZ_STORE_ID,
+    store_passwd: SSLCOMMERZ_STORE_PASS,
+    total_amount: amount,
+    currency: SSLCOMMERZ_CURRENCY,
+    tran_id: order.transactionId,
+    success_url: `${apiBase}/api/payments/success`,
+    fail_url: `${apiBase}/api/payments/fail`,
+    cancel_url: `${apiBase}/api/payments/cancel`,
+    ipn_url: `${apiBase}/api/payments/ipn`,
+    shipping_method: 'Courier',
+    num_of_item: String(itemCount),
+    product_name: productName,
+    product_category: 'Groceries',
+    product_profile: 'general',
+    cus_name: order.customerName.slice(0, 100),
+    cus_email: email || 'customer@greenbasket.local',
+    cus_add1: address.address,
+    cus_city: address.city,
+    cus_state: address.state,
+    cus_postcode: address.postcode,
+    cus_country: address.country,
+    cus_phone: order.contactNumber.slice(0, 20),
+    ship_name: order.customerName.slice(0, 100),
+    ship_add1: address.address,
+    ship_city: address.city,
+    ship_state: address.state,
+    ship_postcode: address.postcode,
+    ship_country: address.country,
+    emi_option: '0',
+    product_amount: amount,
+    discount_amount: '0',
+    convenience_fee: '0',
+  };
+
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) {
+    form.append(key, value ?? '');
+  }
+
+  const result = await callSslCommerz(SSLCOMMERZ_INIT_URL, {
+    method: 'POST',
+    body: form,
+  });
+
+  if (!result.reachable) {
+    return { ok: false, retryable: true };
+  }
+
+  const data = result.data;
+  const gatewayPageUrl = normalizePaymentText(data?.GatewayPageURL);
+  const gatewayStatus = normalizePaymentText(data?.status).toUpperCase();
+
+  if (
+    gatewayStatus !== 'SUCCESS' ||
+    !gatewayPageUrl ||
+    !isSslCommerzGatewayUrl(gatewayPageUrl)
+  ) {
+    // Log only the gateway's own status fields, never the credentials
+    console.error('SSLCommerz session failed:', {
+      httpStatus: result.status,
+      status: data?.status || null,
+      reason: data?.failedreason || null,
+    });
+    return { ok: false, retryable: false };
+  }
+
+  return { ok: true, gatewayPageUrl };
+};
+
+// Asks SSLCommerz to validate the payment (val_id) and checks that the
+// validated transaction id, amount and currency match the stored order.
+const validateSslCommerzPayment = async ({ valId, order }) => {
+  const id = normalizePaymentText(valId);
+
+  if (!id) {
+    return {
+      outcome: 'invalid',
+      reason: 'Missing validation id (val_id)',
+      gateway: {},
+      retryable: false,
+    };
+  }
+
+  const url = new URL(SSLCOMMERZ_VALIDATE_URL);
+  url.searchParams.set('val_id', id);
+  url.searchParams.set('store_id', SSLCOMMERZ_STORE_ID);
+  url.searchParams.set('store_passwd', SSLCOMMERZ_STORE_PASS);
+  url.searchParams.set('format', 'json');
+  url.searchParams.set('v', '1');
+
+  const result = await callSslCommerz(url.toString(), { method: 'GET' });
+
+  if (!result.reachable || !result.data || result.status >= 500) {
+    return {
+      outcome: 'retry',
+      reason: 'Could not reach the SSLCommerz validation service',
+      retryable: true,
+    };
+  }
+
+  const data = result.data;
+  const status = normalizePaymentText(data.status).toUpperCase();
+  const tranId = normalizePaymentText(data.tran_id);
+  const validatedAmount = Number(data.amount);
+  const validatedCurrency = normalizePaymentText(
+    data.currency || SSLCOMMERZ_CURRENCY
+  ).toUpperCase();
+  const expectedCurrency = normalizePaymentText(
+    order.currency || SSLCOMMERZ_CURRENCY
+  ).toUpperCase();
+
+  const gateway = {
+    valId: normalizePaymentText(data.val_id || id),
+    validationStatus: status || 'UNKNOWN',
+    validatedAt: new Date(),
+    amount: Number.isFinite(validatedAmount) ? roundMoney(validatedAmount) : null,
+    currency: validatedCurrency,
+  };
+
+  if (status !== 'VALID' && status !== 'VALIDATED') {
+    return {
+      outcome: 'invalid',
+      reason: `Gateway rejected validation (${status || 'UNKNOWN'})`,
+      gateway,
+      retryable: false,
+    };
+  }
+
+  if (tranId !== order.transactionId) {
+    return {
+      outcome: 'invalid',
+      reason: 'Validated transaction id does not match this order',
+      gateway,
+      retryable: false,
+    };
+  }
+
+  if (
+    !Number.isFinite(validatedAmount) ||
+    Math.abs(validatedAmount - roundMoney(order.totalAmount)) > 0.01
+  ) {
+    return {
+      outcome: 'invalid',
+      reason: 'Validated amount does not match the order total',
+      gateway,
+      retryable: false,
+    };
+  }
+
+  if (validatedCurrency !== expectedCurrency) {
+    return {
+      outcome: 'invalid',
+      reason: 'Validated currency does not match the order currency',
+      gateway,
+      retryable: false,
+    };
+  }
+
+  return {
+    outcome: 'valid',
+    gateway: {
+      ...gateway,
+      bankTranId: normalizePaymentText(data.bank_tran_id),
+      cardType: normalizePaymentText(data.card_type),
+      cardBrand: normalizePaymentText(data.card_brand || data.card_type),
+      cardIssuer: normalizePaymentText(data.card_issuer),
+      riskLevel:
+        data.risk_level != null && data.risk_level !== ''
+          ? Number(data.risk_level)
+          : null,
+      riskTitle: normalizePaymentText(data.risk_title),
+      storeAmount:
+        data.store_amount != null && data.store_amount !== ''
+          ? Number(data.store_amount)
+          : null,
+      tranDate: normalizePaymentText(data.tran_date),
+    },
+  };
+};
+
+// Moves a pending order + its transaction to their final payment state. The
+// atomic filter on paymentOutcome:'pending' means only the first callback wins,
+// so repeated callbacks/IPNs are idempotent and a coupon is only counted once.
+const finalizePaymentOutcome = async ({
+  orderId,
+  txn,
+  outcome,
+  gateway = {},
+  cancelReason,
+}) => {
+  const id = String(orderId || '').trim();
+  const transactionId = normalizePaymentText(txn);
+
+  if (!OBJECT_ID_PATTERN.test(id) || !transactionId) {
+    return { order: null, changed: false };
+  }
+
+  const existing = await ordersCollection.findOne({
+    _id: new ObjectId(id),
+    transactionId,
+  });
+
+  if (!existing) {
+    return { order: null, changed: false };
+  }
+
+  if (existing.paymentOutcome !== 'pending') {
+    // Already finalised: report the stored outcome, never overwrite it
+    return { order: existing, changed: false };
+  }
+
+  const now = new Date();
+  const outcomeCopy = {
+    success: {
+      order: {
+        status: 'Confirmed',
+        paymentStatus: 'Paid',
+        paymentOutcome: 'success',
+        paidAt: now,
+        updatedAt: now,
+      },
+      transaction: {
+        paymentStatus: 'Paid',
+        paymentOutcome: 'success',
+        paidAt: now,
+        updatedAt: now,
+      },
+    },
+    fail: {
+      order: {
+        status: 'Cancelled',
+        paymentStatus: 'Failed',
+        paymentOutcome: 'fail',
+        cancelledAt: now,
+        cancelReason: cancelReason || 'Payment failed',
+        updatedAt: now,
+      },
+      transaction: {
+        paymentStatus: 'Failed',
+        paymentOutcome: 'fail',
+        updatedAt: now,
+      },
+    },
+    cancel: {
+      order: {
+        status: 'Cancelled',
+        paymentStatus: 'Unpaid',
+        paymentOutcome: 'cancel',
+        cancelledAt: now,
+        cancelReason: cancelReason || 'Payment cancelled',
+        updatedAt: now,
+      },
+      transaction: {
+        paymentStatus: 'Unpaid',
+        paymentOutcome: 'cancel',
+        updatedAt: now,
+      },
+    },
+  }[outcome];
+
+  if (!outcomeCopy) {
+    return { order: existing, changed: false };
+  }
+
+  const paymentGateway = {
+    ...(existing.paymentGateway || {}),
+    ...gateway,
+    finalizedAt: now,
+  };
+
+  const updatedOrder = unwrapFindOneAndUpdate(
+    await ordersCollection.findOneAndUpdate(
+      {
+        _id: existing._id,
+        transactionId,
+        paymentOutcome: 'pending',
+      },
+      {
+        $set: {
+          ...outcomeCopy.order,
+          paymentGateway,
+        },
+      },
+      { returnDocument: 'after' }
+    )
+  );
+
+  if (!updatedOrder) {
+    const latest = await ordersCollection.findOne({
+      _id: existing._id,
+      transactionId,
+    });
+    return { order: latest, changed: false };
+  }
+
+  await transactionsCollection.updateOne(
+    { transactionId, orderId: id },
+    {
+      $set: {
+        ...outcomeCopy.transaction,
+        paymentGateway,
+      },
+    }
+  );
+
+  // A successful online payment consumes one use of the coupon. This runs
+  // once because only the first callback wins the atomic update above.
+  if (outcome === 'success' && updatedOrder.couponCode) {
+    await couponsCollection.updateOne(
+      { code: updatedOrder.couponCode },
+      { $inc: { usedCount: 1 }, $set: { updatedAt: now } }
+    );
+  }
+
+  return { order: updatedOrder, changed: true };
+};
+
+const findOrderByTransactionId = async (transactionId) => {
+  const txn = normalizePaymentText(transactionId);
+  if (!txn) return null;
+  return ordersCollection.findOne({
+    transactionId: txn,
+    paymentMethod: 'SSLCommerz',
+  });
+};
+
+const buildResultUrl = (status, orderId = '', txn = '') =>
+  `${CLIENT_URL}/dashboard/customer/checkout/result?status=${encodeURIComponent(status)}&orderId=${encodeURIComponent(orderId)}&txn=${encodeURIComponent(txn)}`;
+
+// SSLCommerz can send fields in the POST body (success / fail / cancel / IPN)
+// or in the query string (GET status lookups)
+const readCallbackFields = (req) => ({
+  ...(req.query && typeof req.query === 'object' ? req.query : {}),
+  ...(req.body && typeof req.body === 'object' ? req.body : {}),
+});
+
+// Validates a successful payment with SSLCommerz and finalises the order.
+// Shared by the browser success callback and the IPN listener so both paths
+// run the exact same checks.
+const resolveSslCommerzSuccess = async ({ order, valId, source }) => {
+  const orderId = order._id.toString();
+  const txn = order.transactionId;
+
+  if (order.paymentOutcome !== 'pending') {
+    return {
+      outcome: order.paymentOutcome || 'fail',
+      orderId,
+      txn,
+      alreadyFinalized: true,
+    };
+  }
+
+  const validation = await validateSslCommerzPayment({ valId, order });
+
+  if (validation.outcome === 'retry') {
+    // Validation service unreachable: keep the order pending so the IPN or a
+    // later callback can still finish it. Remember the val_id for reference.
+    const now = new Date();
+    try {
+      await ordersCollection.updateOne(
+        { _id: order._id, paymentOutcome: 'pending' },
+        {
+          $set: {
+            'paymentGateway.pendingValId': normalizePaymentText(valId),
+            'paymentGateway.lastCallbackAt': now,
+            'paymentGateway.validationSource': source,
+            updatedAt: now,
+          },
+        }
+      );
+      await transactionsCollection.updateOne(
+        { transactionId: txn, orderId },
+        {
+          $set: {
+            'paymentGateway.pendingValId': normalizePaymentText(valId),
+            'paymentGateway.lastCallbackAt': now,
+            updatedAt: now,
+          },
+        }
+      );
+    } catch (error) {
+      console.error('Saving pending payment callback failed:', error);
+    }
+
+    return {
+      outcome: 'pending',
+      retryable: true,
+      reason: validation.reason,
+      orderId,
+      txn,
+    };
+  }
+
+  if (validation.outcome === 'valid') {
+    const { order: finalized } = await finalizePaymentOutcome({
+      orderId,
+      txn,
+      outcome: 'success',
+      gateway: { ...validation.gateway, validationSource: source },
+    });
+
+    return {
+      outcome: finalized?.paymentOutcome || 'fail',
+      orderId,
+      txn,
+    };
+  }
+
+  // Validation failed: forged callback, declined transaction, or a mismatched
+  // transaction id / amount / currency. The order is cancelled as Failed.
+  const { order: finalized } = await finalizePaymentOutcome({
+    orderId,
+    txn,
+    outcome: 'fail',
+    gateway: {
+      ...(validation.gateway || {}),
+      validationSource: source,
+      validationReason: validation.reason,
+    },
+    cancelReason: 'Payment validation failed',
+  });
+
+  return {
+    outcome: finalized?.paymentOutcome || 'fail',
+    orderId,
+    txn,
+    reason: validation.reason,
+  };
+};
+
+/* ---------- Checkout + payments (SSLCommerz hosted checkout + Cash on Delivery) ---------- */
+
+app.get('/api/payments/config', (req, res) => {
+  res.json({
+    sslcommerz: {
+      enabled: SSLCOMMERZ_CONFIGURED,
+      live: SSLCOMMERZ_IS_LIVE,
+      mode: sslcommerzMode(),
+      currency: SSLCOMMERZ_CURRENCY,
+    },
+  });
+});
 
 app.post('/api/payments/initiate', async (req, res) => {
   try {
@@ -2681,6 +3210,13 @@ app.post('/api/payments/initiate', async (req, res) => {
     }
 
     const paymentMethod = String(body.paymentMethod || '').trim();
+    if (paymentMethod === 'Stripe') {
+      return res.status(400).json({
+        message:
+          'Stripe checkout is not available. Please pay with SSLCommerz or Cash on Delivery.',
+      });
+    }
+
     if (!PAYMENT_METHODS.includes(paymentMethod)) {
       return res
         .status(400)
@@ -2688,16 +3224,12 @@ app.post('/api/payments/initiate', async (req, res) => {
     }
 
     const isCashOnDelivery = paymentMethod === 'Cash on Delivery';
-    const requestedRoute = String(body.callbackRoute || '').trim();
-    let callbackRoute = '/success';
 
-    if (!isCashOnDelivery) {
-      if (!CALLBACK_OUTCOMES[requestedRoute]) {
-        return res.status(400).json({
-          message: 'Please choose a valid callback simulation route.',
-        });
-      }
-      callbackRoute = requestedRoute;
+    if (!isCashOnDelivery && !SSLCOMMERZ_CONFIGURED) {
+      return res.status(503).json({
+        message:
+          'Online payment is not available right now. Please choose Cash on Delivery.',
+      });
     }
 
     const rawItems = Array.isArray(body.items) ? body.items : [];
@@ -2827,8 +3359,51 @@ app.post('/api/payments/initiate', async (req, res) => {
     const storeIds = [...new Set(orderItems.map((item) => item.storeId))];
     const primaryItem = orderItems[0];
     const now = new Date();
-    const orderNumber = await getNextOrderNumber();
     const transactionId = makeTransactionId();
+    const itemCount = orderItems.reduce((sum, item) => sum + item.quantity, 0);
+    const apiBase = (
+      process.env.API_BASE_URL || `${req.protocol}://${req.get('host')}`
+    ).replace(/\/+$/, '');
+    const currency = SSLCOMMERZ_CURRENCY;
+
+    // Gateway details stored on the order/transaction (never the store password)
+    const paymentGateway = {
+      provider: 'SSLCommerz',
+      mode: sslcommerzMode(),
+      amount: totalAmount,
+      currency,
+      initiatedAt: now,
+    };
+
+    // Start the hosted SSLCommerz session BEFORE saving anything, so a gateway
+    // outage leaves no orphan order behind and the customer's cart stays intact.
+    let gatewaySession = null;
+
+    if (!isCashOnDelivery) {
+      gatewaySession = await createSslCommerzSession({
+        order: {
+          transactionId,
+          customerName,
+          contactNumber,
+          deliveryAddress,
+          totalAmount,
+        },
+        email: user.email || '',
+        itemCount,
+        apiBase,
+      });
+
+      if (!gatewaySession.ok) {
+        return res.status(gatewaySession.retryable ? 503 : 502).json({
+          message:
+            'The payment gateway could not start your payment. Please try again or choose Cash on Delivery.',
+        });
+      }
+
+      paymentGateway.gatewayPageUrl = gatewaySession.gatewayPageUrl;
+    }
+
+    const orderNumber = await getNextOrderNumber();
 
     // One order per checkout, even when the cart spans several stores
     const orderDoc = {
@@ -2847,11 +3422,12 @@ app.post('/api/payments/initiate', async (req, res) => {
       discountAmount,
       couponCode: coupon ? coupon.code : null,
       totalAmount,
+      currency,
       paymentMethod,
-      callbackRoute,
       paymentStatus: 'Unpaid',
       // Cash on Delivery has no gateway step, so it is finalised right away
       paymentOutcome: isCashOnDelivery ? 'success' : 'pending',
+      paymentGateway: isCashOnDelivery ? null : paymentGateway,
       transactionId,
       paidAt: null,
       cancelledAt: null,
@@ -2865,29 +3441,41 @@ app.post('/api/payments/initiate', async (req, res) => {
     const orderResult = await ordersCollection.insertOne(orderDoc);
     const orderId = orderResult.insertedId.toString();
 
-    await transactionsCollection.insertOne({
-      transactionId,
-      orderId,
-      orderNumber,
-      userId: user._id.toString(),
-      customerName,
-      customerEmail: user.email || '',
-      storeId: primaryItem.storeId,
-      storeName: primaryItem.storeName,
-      amount: totalAmount,
-      currency: 'USD',
-      paymentMethod,
-      gateway: paymentMethod,
-      paymentStatus: isCashOnDelivery ? 'Unpaid' : 'Pending',
-      paymentOutcome: orderDoc.paymentOutcome,
-      createdAt: now,
-      updatedAt: now,
-      paidAt: null,
-      isSample: false,
-    });
+    try {
+      await transactionsCollection.insertOne({
+        transactionId,
+        orderId,
+        orderNumber,
+        userId: user._id.toString(),
+        customerName,
+        customerEmail: user.email || '',
+        storeId: primaryItem.storeId,
+        storeName: primaryItem.storeName,
+        amount: totalAmount,
+        currency,
+        paymentMethod,
+        gateway: paymentMethod,
+        paymentStatus: isCashOnDelivery ? 'Unpaid' : 'Pending',
+        paymentOutcome: orderDoc.paymentOutcome,
+        paymentGateway: orderDoc.paymentGateway,
+        createdAt: now,
+        updatedAt: now,
+        paidAt: null,
+        isSample: false,
+      });
+    } catch (error) {
+      // No transaction row means the order can't be tracked, so roll it back
+      console.error('Transaction insert error:', error);
+      await ordersCollection
+        .deleteOne({ _id: orderResult.insertedId })
+        .catch(() => {});
+      return res
+        .status(500)
+        .json({ message: 'Failed to place your order. Please try again.' });
+    }
 
     // Cash on Delivery is finalised right away, so the coupon counts as used.
-    // Online payments count the coupon in the success callback instead.
+    // Online payments count the coupon only after SSLCommerz validation succeeds.
     if (coupon && isCashOnDelivery) {
       await couponsCollection.updateOne(
         { _id: coupon._id },
@@ -2895,19 +3483,14 @@ app.post('/api/payments/initiate', async (req, res) => {
       );
     }
 
-    const apiBase = (
-      process.env.API_BASE_URL || `${req.protocol}://${req.get('host')}`
-    ).replace(/\/+$/, '');
-
-    // Online gateways bounce through the simulated callback route chosen at checkout
     const redirectUrl = isCashOnDelivery
-      ? `${CLIENT_URL}/dashboard/customer/checkout/result?status=success&orderId=${orderId}&txn=${transactionId}&method=cod`
-      : `${apiBase}/api/payments${callbackRoute}?orderId=${orderId}&txn=${transactionId}`;
+      ? `${buildResultUrl('success', orderId, transactionId)}&method=cod`
+      : gatewaySession.gatewayPageUrl;
 
     res.status(201).json({
       message: isCashOnDelivery
         ? 'Order placed successfully. Pay in cash when it arrives.'
-        : 'Order created. Continue to the payment gateway.',
+        : 'Order created. Redirecting to the secure SSLCommerz payment page.',
       orderId,
       orderNumber,
       transactionId,
@@ -2926,121 +3509,224 @@ app.post('/api/payments/initiate', async (req, res) => {
   }
 });
 
-// Simulated gateway callbacks: /success, /fail and /cancel all share one handler.
-// The first callback for a transaction decides the outcome; repeats are idempotent.
-const handlePaymentCallback = (outcome) => async (req, res) => {
-  const orderId = String(req.query.orderId || '').trim();
-  const txn = String(req.query.txn || '').trim();
-
-  const resultUrl = (status, id = orderId, transaction = txn) =>
-    `${CLIENT_URL}/dashboard/customer/checkout/result?status=${encodeURIComponent(status)}&orderId=${encodeURIComponent(id)}&txn=${encodeURIComponent(transaction)}`;
+// SSLCommerz browser callbacks (POST, form-urlencoded). Each one redirects the
+// shopper back to the frontend result page, which reads the saved order state.
+const handleSslCommerzSuccess = async (req, res) => {
+  const fields = readCallbackFields(req);
+  const txn = normalizePaymentText(fields.tran_id || fields.txn);
+  const valId = normalizePaymentText(fields.val_id);
 
   try {
-    if (!OBJECT_ID_PATTERN.test(orderId) || !txn) {
-      return res.redirect(resultUrl('fail', '', ''));
+    const order = await findOrderByTransactionId(txn);
+
+    if (!order) {
+      return res.redirect(303, buildResultUrl('fail'));
     }
 
-    const now = new Date();
-    const outcomeUpdates = {
-      success: {
-        order: {
-          status: 'Confirmed',
-          paymentStatus: 'Paid',
-          paymentOutcome: 'success',
-          paidAt: now,
-          updatedAt: now,
-        },
-        transaction: {
-          paymentStatus: 'Paid',
-          paymentOutcome: 'success',
-          paidAt: now,
-          updatedAt: now,
-        },
-      },
-      fail: {
-        order: {
-          status: 'Cancelled',
-          paymentStatus: 'Failed',
-          paymentOutcome: 'fail',
-          cancelledAt: now,
-          cancelReason: 'Payment failed',
-          updatedAt: now,
-        },
-        transaction: {
-          paymentStatus: 'Failed',
-          paymentOutcome: 'fail',
-          updatedAt: now,
-        },
-      },
-      cancel: {
-        order: {
-          status: 'Cancelled',
-          paymentStatus: 'Unpaid',
-          paymentOutcome: 'cancel',
-          cancelledAt: now,
-          cancelReason: 'Payment cancelled',
-          updatedAt: now,
-        },
-        transaction: {
-          paymentStatus: 'Unpaid',
-          paymentOutcome: 'cancel',
-          updatedAt: now,
-        },
-      },
-    }[outcome];
+    const result = await resolveSslCommerzSuccess({
+      order,
+      valId,
+      source: 'success-callback',
+    });
 
-    if (!outcomeUpdates) {
-      return res.redirect(resultUrl('fail'));
-    }
-
-    const updatedOrder = unwrapFindOneAndUpdate(
-      await ordersCollection.findOneAndUpdate(
-        { _id: new ObjectId(orderId), transactionId: txn, paymentOutcome: 'pending' },
-        { $set: outcomeUpdates.order },
-        { returnDocument: 'after' }
-      )
+    return res.redirect(
+      303,
+      buildResultUrl(result.outcome, result.orderId, result.txn)
     );
-
-    if (!updatedOrder) {
-      // Already finalised (or never matched): report the stored outcome as-is
-      const existing = await ordersCollection.findOne({
-        _id: new ObjectId(orderId),
-        transactionId: txn,
-      });
-
-      if (!existing) {
-        return res.redirect(resultUrl('fail', '', ''));
-      }
-
-      return res.redirect(
-        resultUrl(existing.paymentOutcome || 'fail', orderId, txn)
-      );
-    }
-
-    await transactionsCollection.updateOne(
-      { transactionId: txn, orderId },
-      { $set: outcomeUpdates.transaction }
-    );
-
-    // A successful online payment consumes one use of the coupon. This runs
-    // once because only the first callback wins the atomic update above.
-    if (outcome === 'success' && updatedOrder.couponCode) {
-      await couponsCollection.updateOne(
-        { code: updatedOrder.couponCode },
-        { $inc: { usedCount: 1 }, $set: { updatedAt: now } }
-      );
-    }
-
-    return res.redirect(resultUrl(outcome, orderId, txn));
   } catch (error) {
-    console.error(`Payment ${outcome} callback error:`, error);
-    return res.redirect(resultUrl('fail'));
+    console.error('SSLCommerz success callback error:', error);
+
+    try {
+      const order = await findOrderByTransactionId(txn);
+      if (order) {
+        return res.redirect(
+          303,
+          buildResultUrl(
+            order.paymentOutcome || 'pending',
+            order._id.toString(),
+            order.transactionId
+          )
+        );
+      }
+    } catch {
+      // fall through to the generic failure redirect
+    }
+
+    return res.redirect(303, buildResultUrl('fail'));
   }
 };
 
-app.get('/api/payments/success', handlePaymentCallback('success'));
-app.get('/api/payments/fail', handlePaymentCallback('fail'));
-app.get('/api/payments/cancel', handlePaymentCallback('cancel'));
+// fail_url / cancel_url: only a still-pending order can be marked failed or
+// cancelled, so a late fail callback can never downgrade a paid order.
+const handleSslCommerzOutcomeCallback = (outcome) => async (req, res) => {
+  const fields = readCallbackFields(req);
+  const txn = normalizePaymentText(fields.tran_id || fields.txn);
+
+  try {
+    const order = await findOrderByTransactionId(txn);
+
+    if (!order) {
+      return res.redirect(303, buildResultUrl('fail'));
+    }
+
+    const orderId = order._id.toString();
+    const callbackAmount = Number(fields.amount);
+
+    const { order: finalized } = await finalizePaymentOutcome({
+      orderId,
+      txn: order.transactionId,
+      outcome,
+      gateway: {
+        callbackStatus: normalizePaymentText(fields.status).toUpperCase(),
+        gatewayMessage: normalizePaymentText(
+          fields.error ||
+            fields.failedreason ||
+            fields.error_desc ||
+            (outcome === 'cancel'
+              ? 'Payment cancelled on the SSLCommerz page'
+              : 'Payment failed on the SSLCommerz page')
+        ),
+        amount:
+          fields.amount != null &&
+          fields.amount !== '' &&
+          Number.isFinite(callbackAmount)
+            ? roundMoney(callbackAmount)
+            : null,
+        currency: normalizePaymentText(
+          fields.currency || SSLCOMMERZ_CURRENCY
+        ).toUpperCase(),
+        bankTranId: normalizePaymentText(fields.bank_tran_id),
+        callbackAt: new Date(),
+      },
+      cancelReason:
+        outcome === 'cancel' ? 'Payment cancelled' : 'Payment failed',
+    });
+
+    return res.redirect(
+      303,
+      buildResultUrl(
+        finalized?.paymentOutcome || outcome,
+        orderId,
+        order.transactionId
+      )
+    );
+  } catch (error) {
+    console.error(`SSLCommerz ${outcome} callback error:`, error);
+    return res.redirect(303, buildResultUrl('fail'));
+  }
+};
+
+// Server-to-server IPN. Idempotent: responds "OK" once the notification has
+// been handled (or safely ignored), and asks SSLCommerz to retry when the
+// validation service is temporarily unreachable.
+app.post('/api/payments/ipn', async (req, res) => {
+  const fields = readCallbackFields(req);
+  const txn = normalizePaymentText(fields.tran_id);
+  const gatewayStatus = normalizePaymentText(fields.status).toUpperCase();
+  const sendOk = () => res.status(200).type('text/plain').send('OK');
+
+  if (!txn) {
+    return sendOk();
+  }
+
+  try {
+    const order = await findOrderByTransactionId(txn);
+
+    if (!order) {
+      console.warn('SSLCommerz IPN for unknown transaction:', txn.slice(0, 64));
+      return sendOk();
+    }
+
+    if (order.paymentOutcome !== 'pending') {
+      return sendOk();
+    }
+
+    const orderId = order._id.toString();
+
+    if (gatewayStatus === 'FAILED' || gatewayStatus === 'FAIL') {
+      await finalizePaymentOutcome({
+        orderId,
+        txn,
+        outcome: 'fail',
+        gateway: {
+          callbackStatus: gatewayStatus,
+          gatewayMessage: normalizePaymentText(
+            fields.error || fields.failedreason || 'Payment failed at gateway'
+          ),
+          ipnAt: new Date(),
+        },
+        cancelReason: 'Payment failed',
+      });
+      return sendOk();
+    }
+
+    if (gatewayStatus === 'CANCELLED' || gatewayStatus === 'CANCELED') {
+      await finalizePaymentOutcome({
+        orderId,
+        txn,
+        outcome: 'cancel',
+        gateway: {
+          callbackStatus: gatewayStatus,
+          gatewayMessage: 'Payment cancelled at gateway',
+          ipnAt: new Date(),
+        },
+        cancelReason: 'Payment cancelled',
+      });
+      return sendOk();
+    }
+
+    if (normalizePaymentText(fields.val_id)) {
+      const result = await resolveSslCommerzSuccess({
+        order,
+        valId: fields.val_id,
+        source: 'ipn',
+      });
+
+      if (result.retryable) {
+        return res.status(503).type('text/plain').send('RETRY');
+      }
+    }
+
+    return sendOk();
+  } catch (error) {
+    console.error('SSLCommerz IPN error:', error);
+    return res.status(503).type('text/plain').send('RETRY');
+  }
+});
+
+app.post('/api/payments/success', handleSslCommerzSuccess);
+app.post('/api/payments/fail', handleSslCommerzOutcomeCallback('fail'));
+app.post('/api/payments/cancel', handleSslCommerzOutcomeCallback('cancel'));
+
+// GET versions are read-only status lookups: they never change payment state,
+// they only redirect to the result page with the saved order outcome.
+const handlePaymentStatusLookup = async (req, res) => {
+  try {
+    const txn = normalizePaymentText(req.query.tran_id || req.query.txn);
+    const order = await findOrderByTransactionId(txn);
+
+    if (!order) {
+      return res.redirect(303, buildResultUrl('fail'));
+    }
+
+    return res.redirect(
+      303,
+      buildResultUrl(
+        order.paymentOutcome || 'pending',
+        order._id.toString(),
+        order.transactionId
+      )
+    );
+  } catch (error) {
+    console.error('Payment status lookup error:', error);
+    return res.redirect(303, buildResultUrl('fail'));
+  }
+};
+
+app.get(
+  ['/api/payments/success', '/api/payments/fail', '/api/payments/cancel'],
+  handlePaymentStatusLookup
+);
 
 app.get('/', async (req, res) => {
   res.send('Server is running fine...');

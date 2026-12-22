@@ -1,0 +1,237 @@
+# GreenBasket API Server
+
+Express + MongoDB backend for the **GreenBasket** grocery marketplace (Next.js frontend:
+[green-basket-grocery-market](https://github.com/theopsupcorp1009/green-basket-grocery-market)).
+
+It powers the storefront catalogue, customer accounts and orders, coupon validation,
+image uploads, the admin / store manager / customer dashboards, and the **SSLCommerz
+hosted checkout** with Cash on Delivery as a fallback.
+
+## Tech stack
+
+- Node.js (ES modules) + Express 5
+- MongoDB Node.js driver 7 (`greenbasket-database`)
+- Multer + imgbb for image uploads
+- dotenv for configuration
+- SSLCommerz hosted checkout (sandbox and live) over HTTPS
+
+## Getting started
+
+```bash
+cd green-basket-server
+npm install
+cp .env.example .env    # then fill in the values
+node index.js
+```
+
+The API starts on `http://localhost:5000` (or `PORT`). Start the Next.js frontend on
+`http://localhost:3000` (or update `CLIENT_URL`) so payment redirects land back on the
+result page.
+
+Optional seed data for the dashboard order lists:
+
+```bash
+npm run seed:orders
+```
+
+## Environment variables
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `MONGODB_URL` | Yes | MongoDB connection string for `greenbasket-database`. Shared with the frontend (Better Auth stores users/sessions in the same database). |
+| `PORT` | No | API port. Defaults to `5000`. |
+| `CLIENT_URL` | No | Frontend origin used by CORS and for redirecting back to the checkout result page. Defaults to `http://localhost:3000`. |
+| `IMGBB_API_KEY` | For uploads | imgbb API key used by `/api/uploads/image`. |
+| `SSLCOMMERZ_STORE_ID` | For online payment | SSLCommerz store ID. |
+| `SSLCOMMERZ_STORE_PASS` | For online payment | SSLCommerz store password. **Backend only** - never sent to the browser or stored in the database. |
+| `SSLCOMMERZ_STORE_IS_LIVE` | No | `false` (default) uses `https://sandbox.sslcommerz.com`; `true` uses `https://securepay.sslcommerz.com`. |
+| `API_BASE_URL` | Optional | Public HTTPS origin of this API used to build the callback/IPN URLs. Needed when the API sits behind a tunnel or proxy; otherwise the request host is used. |
+
+The real `.env` is git-ignored. Commit only `.env.example`.
+
+## Payment flow (SSLCommerz hosted checkout)
+
+Checkout supports two methods: **SSLCommerz** and **Cash on Delivery**. Stripe is no
+longer selectable (legacy seeded orders that mention it are display-only, and
+`POST /api/payments/initiate` rejects `paymentMethod: "Stripe"` with `400`).
+
+### 1. Checkout
+
+1. The checkout page calls `GET /api/payments/config` to learn whether online payment
+   is configured and whether it runs in sandbox or live mode.
+2. On submit, the page calls `POST /api/payments/initiate` with the customer details,
+   cart items, optional coupon code and payment method. The backend re-validates the
+   customer, items, stock, coupon and totals - prices are never trusted from the client.
+3. For **SSLCommerz** the backend first opens a hosted-checkout session
+   (`POST {base}/gwprocess/v4/api.php`) with:
+   - `tran_id` - the generated transaction id, unique per order
+   - `success_url`, `fail_url`, `cancel_url` - `POST` endpoints on this API
+   - `ipn_url` - the server-to-server IPN endpoint on this API
+   - the total amount in USD and the customer's delivery address mapped to the
+     gateway's billing fields
+4. Only after the gateway returns a `GatewayPageURL` does the backend save the order
+   and its transaction row, then returns `{ redirectUrl }` so the browser can continue
+   to the SSLCommerz payment page. If the gateway cannot start the session, nothing
+   is saved and the response is `502`/`503`, so no orphan order is left behind and the
+   customer's cart stays intact.
+
+While waiting for the shopper to pay:
+
+| Collection | `status` / `paymentStatus` | `paymentOutcome` |
+| --- | --- | --- |
+| `orders` | `status: "Pending"`, `paymentStatus: "Unpaid"` | `"pending"` |
+| `transactions` | `paymentStatus: "Pending"` | `"pending"` |
+
+The order and transaction also store safe gateway metadata under `paymentGateway`
+(`provider`, `mode`, `amount`, `currency`, `initiatedAt`, `gatewayPageUrl`). No
+credentials or gateway session keys are stored.
+
+### 2. Browser callbacks
+
+After the shopper finishes (or leaves) the SSLCommerz page, SSLCommerz POSTs a
+form-urlencoded body to one of:
+
+- `POST /api/payments/success`
+- `POST /api/payments/fail`
+- `POST /api/payments/cancel`
+
+Each handler replies with `303 See Other` to the frontend result page:
+
+```
+{CLIENT_URL}/dashboard/customer/checkout/result?status=<outcome>&orderId=<id>&txn=<transactionId>
+```
+
+**Success is never trusted from the callback body.** The handler takes `tran_id` and
+`val_id`, looks up the order, and calls the SSLCommerz validator API
+(`GET {base}/validator/api/validationserverAPI.php`) server-side. The payment is only
+accepted when:
+
+- the validation status is `VALID` or `VALIDATED`
+- the validated `tran_id` matches the stored transaction id
+- the validated amount matches the order total (within `0.01`)
+- the validated currency matches the order currency
+
+Outcomes:
+
+| Event | `orders.status` | `orders.paymentStatus` | `paymentOutcome` | `transactions.paymentStatus` |
+| --- | --- | --- | --- | --- |
+| Validated success | `Confirmed` | `Paid` (sets `paidAt`) | `"success"` | `Paid` |
+| Failed payment / invalid validation | `Cancelled` | `Failed` | `"fail"` | `Failed` |
+| Cancelled on the gateway page | `Cancelled` | `Unpaid` | `"cancel"` | `Unpaid` |
+| Validation service unreachable | unchanged (`Pending`) | `Unpaid` | stays `"pending"` | stays `Pending` |
+
+- A forged or mismatched success callback marks the order `Cancelled` / `Failed` with
+  a `paymentGateway.validationReason` and can never mark it `Paid`.
+- When the validator cannot be reached, the order stays `pending`; the result page
+  shows **Payment Pending** with a **Refresh Status** button, and a later callback or
+  IPN can still finalise it.
+- `fail` and `cancel` callbacks only apply to an order that is still `pending`, so a
+  late fail/cancel can never downgrade a paid order.
+- Finalisation uses an atomic `paymentOutcome: "pending"` filter, so repeated or
+  concurrent callbacks and IPNs are idempotent and the **first** outcome wins.
+- A coupon's `usedCount` is incremented exactly once, when the first validated success
+  is saved.
+
+### 3. IPN (server-to-server)
+
+`POST /api/payments/ipn` receives SSLCommerz's Instant Payment Notification. It uses
+the same validation and finalisation logic as the success callback (source recorded
+as `"ipn"`):
+
+- `status=VALID` with a `val_id` goes through the validator API, exactly like the
+  browser callback.
+- `status=FAILED` / `CANCELLED` finalise a still-pending order as failed / cancelled.
+- Unknown transactions and already-finalised orders are acknowledged and ignored.
+- Returns `200 OK` (`text/plain`) once the notification has been handled, or
+  `503 RETRY` if the validation service is temporarily unreachable so SSLCommerz can
+  retry.
+
+When testing locally, expose the API with a public HTTPS tunnel and set
+`API_BASE_URL=https://<your-tunnel>` so SSLCommerz can reach the callback and IPN URLs.
+
+### 4. Read-only status lookups
+
+`GET /api/payments/success`, `GET /api/payments/fail` and `GET /api/payments/cancel`
+never change payment state. They look up the order by `tran_id` / `txn` and redirect
+to the result page with the already-stored outcome (or `fail` when no order matches).
+
+### 5. Cash on Delivery
+
+Cash on Delivery skips the gateway entirely: the order and transaction are saved right
+away with `status: "Pending"`, `paymentStatus: "Unpaid"`, `paymentOutcome: "success"`,
+the coupon (if any) is counted immediately, and the response redirects straight to the
+result page with `&method=cod`. The cart is cleared only when the result page reports
+success; failed and cancelled SSLCommerz attempts leave the cart untouched.
+
+### Result page
+
+The frontend result page (`/dashboard/customer/checkout/result`) reads the saved order
+from the API and displays the final state: outcome title, order status badge, payment
+status badge, transaction id, gateway transaction id (`bankTranId`), card type, paid
+time, gateway message for failures, and the order summary. On success the cart is
+cleared; on pending the shopper can refresh the status.
+
+## SSLCommerz configuration
+
+```env
+SSLCOMMERZ_STORE_ID=your_store_id
+SSLCOMMERZ_STORE_PASS=your_store_password
+SSLCOMMERZ_STORE_IS_LIVE=false
+```
+
+- `SSLCOMMERZ_STORE_IS_LIVE=false` selects the sandbox (`https://sandbox.sslcommerz.com`).
+- `SSLCOMMERZ_STORE_IS_LIVE=true` selects live payments (`https://securepay.sslcommerz.com`).
+- The frontend only shows the mode badge (`TEST MODE (SANDBOX)` or `Live`) and disables
+  the SSLCommerz option if the backend reports it as not configured.
+- If credentials are missing, `POST /api/payments/initiate` with SSLCommerz returns
+  `503` and asks the shopper to use Cash on Delivery.
+
+### Sandbox test payment
+
+1. Keep `SSLCOMMERZ_STORE_IS_LIVE=false` and restart the server.
+2. At checkout choose **SSLCommerz**, fill in the delivery form and place the order.
+3. On the SSLCommerz sandbox page pay with the test VISA card:
+   - Card number: `4111 1111 1111 1111`
+   - Expiry: any future date (for example `12/30`)
+   - CVC: `111`
+4. On the OTP page enter `123456`:
+   - **Success** completes the payment and posts to `/api/payments/success`.
+   - **Failed** posts to `/api/payments/fail` and the order is cancelled as `Failed`.
+
+Expected result after **Success**: the result page shows **Payment Successful!** with
+status `Confirmed` / `Paid`, the gateway transaction id and card type, the cart badge
+drops to 0, and the order appears as `Paid` in the customer orders page, admin
+transactions page and admin overview.
+
+## API overview
+
+| Area | Endpoints |
+| --- | --- |
+| Payments | `GET /api/payments/config`, `POST /api/payments/initiate`, `POST /api/payments/success\|fail\|cancel`, `POST /api/payments/ipn`, `GET /api/payments/success\|fail\|cancel` |
+| Coupons | `POST /api/coupons/validate` |
+| Customer | `GET /api/customers/overview`, `GET/PUT /api/customers/profile`, `GET /api/customers/orders`, `GET /api/customers/orders/:id`, `PATCH /api/customers/orders/:id/cancel` |
+| Store manager | `GET /api/manager/overview`, `GET /api/manager/products`, `GET /api/manager/orders`, `PATCH /api/manager/orders/:id/status`, `POST/PUT/DELETE /api/products` |
+| Admin | `GET /api/admin/overview`, users, managers, stores, products, orders, transactions and coupons management endpoints under `/api/admin/*` |
+| Uploads | `POST /api/uploads/image`, `PUT /api/products/:id/image` |
+
+Order statuses used by the manager dashboard: **Pending, Confirmed, Processing, Ready
+for Delivery, Out for Delivery, Delivered, Cancelled**.
+
+## Project structure
+
+```
+green-basket-server/
+├── index.js          # Express API: storefront, dashboards, SSLCommerz payments
+├── seed-orders.js    # Optional seeded orders for dashboard lists
+├── .env.example      # Documented environment variables (no secrets)
+└── package.json
+```
+
+## Security notes
+
+- Store credentials live only in the git-ignored `.env` on this server.
+- Payment success always requires server-side validation with SSLCommerz; callback
+  fields such as `status`, `amount` or `currency` from the browser POST are not trusted.
+- Forged, mismatched or late callbacks and IPNs cannot mark an order paid or overwrite
+  a finalised outcome.
+- `GET` payment endpoints are read-only and cannot change state.

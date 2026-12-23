@@ -41,7 +41,10 @@ const DEFAULT_STORE = Object.freeze({
   storeId: 'store_valley_organics',
   storeName: 'Valley Organics',
 });
-const PRODUCT_CATEGORIES = [
+// Initial approved categories seeded into MongoDB on startup. After seeding,
+// the categories collection is the single source of truth: managers request
+// new categories and an admin approves or rejects them.
+const DEFAULT_CATEGORY_NAMES = [
   'Fruits',
   'Vegetables',
   'Dairy & Eggs',
@@ -51,6 +54,9 @@ const PRODUCT_CATEGORIES = [
   'Meat & Seafood',
   'Snacks',
 ];
+const CATEGORY_NAME_MAX_LENGTH = 40;
+const CATEGORY_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9 &'.-]{1,39}$/;
+const CATEGORY_REJECTION_REASON_MAX = 200;
 // Statuses a store manager can pick in Manage Orders (same order as the design)
 const ACTIVE_ORDER_STATUSES = [
   'Pending',
@@ -142,6 +148,8 @@ const countersCollection = db.collection('counters');
 const storesCollection = db.collection('stores');
 const cartsCollection = db.collection('carts');
 const wishlistsCollection = db.collection('wishlists');
+const stockMovementsCollection = db.collection('stockMovements');
+const categoriesCollection = db.collection('categories');
 
 /* ---------- Shared helpers ---------- */
 
@@ -670,18 +678,197 @@ const buildMonthlyRevenue = (monthlyRows = [], now = new Date(), monthCount = 6)
   return buckets;
 };
 
-// Validates the Add / Edit Product form. Store fields are never taken from the browser.
-const parseProductPayload = (body = {}) => {
+/* ---------- Categories (MongoDB-backed, manager request → admin approval) ---------- */
+
+const normalizeCategoryName = (value) =>
+  String(value ?? '').trim().replace(/\s+/g, ' ');
+
+const getCategoryNameKey = (name) => normalizeCategoryName(name).toLowerCase();
+
+const parseCategoryName = (value) => {
+  const name = normalizeCategoryName(value);
+
+  if (name.length < 2 || name.length > CATEGORY_NAME_MAX_LENGTH) {
+    return {
+      error: `Category name must be between 2 and ${CATEGORY_NAME_MAX_LENGTH} characters.`,
+    };
+  }
+
+  if (!CATEGORY_NAME_PATTERN.test(name)) {
+    return {
+      error: `Category name may only use letters, numbers, spaces and these symbols: & ' . -`,
+    };
+  }
+
+  const nameKey = getCategoryNameKey(name);
+
+  // "All" is the storefront's pseudo-filter for every category
+  if (nameKey === 'all') {
+    return { error: 'That category name is reserved.' };
+  }
+
+  return { name, nameKey };
+};
+
+const makeCategorySlug = async (name) => {
+  const base =
+    getCategoryNameKey(name)
+      .replace(/&/g, 'and')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40) || 'category';
+  let slug = base;
+
+  while (await categoriesCollection.findOne({ slug })) {
+    slug = `${base}-${randomBytes(2).toString('hex')}`;
+  }
+
+  return slug;
+};
+
+// Seeds the default categories as approved and adopts any category already used
+// by products, so existing catalogs keep working as soon as the collection is
+// introduced.
+const ensureCategoriesSeeded = async () => {
+  await categoriesCollection.createIndex({ nameKey: 1 }, { unique: true });
+  await categoriesCollection.createIndex({ status: 1, name: 1 });
+
+  const productCategories = await productCollection.distinct('category');
+  const candidates = new Map();
+
+  for (const rawName of [...DEFAULT_CATEGORY_NAMES, ...productCategories]) {
+    const name = normalizeCategoryName(rawName);
+    const nameKey = getCategoryNameKey(name);
+
+    if (name.length < 2 || !nameKey || candidates.has(nameKey)) continue;
+
+    // Seed names come first, so they win on casing
+    candidates.set(nameKey, name);
+  }
+
+  const now = new Date();
+
+  for (const [nameKey, name] of candidates.entries()) {
+    const existing = await categoriesCollection.findOne({ nameKey });
+    if (existing) continue;
+
+    try {
+      await categoriesCollection.insertOne({
+        name,
+        nameKey,
+        slug: await makeCategorySlug(name),
+        status: 'approved',
+        requestedByUserId: null,
+        reviewedByUserId: null,
+        reviewedAt: now,
+        rejectionReason: '',
+        createdAt: now,
+        updatedAt: now,
+      });
+    } catch (error) {
+      // Another process seeded the same category at the same time
+      if (error?.code !== 11000) throw error;
+    }
+  }
+};
+
+const getApprovedCategoryNames = async () => {
+  const categories = await categoriesCollection
+    .find({ status: 'approved' }, { projection: { name: 1 } })
+    .sort({ name: 1, _id: 1 })
+    .toArray();
+
+  return categories.map((category) => category.name);
+};
+
+const toCategoryDto = (category, usersById = new Map()) => {
+  const requester = category.requestedByUserId
+    ? usersById.get(String(category.requestedByUserId)) || null
+    : null;
+  const reviewer = category.reviewedByUserId
+    ? usersById.get(String(category.reviewedByUserId)) || null
+    : null;
+
+  return {
+    _id: category._id.toString(),
+    name: category.name,
+    slug: category.slug || '',
+    status: category.status,
+    requestedByUserId: category.requestedByUserId || null,
+    requestedByName: requester?.name || '',
+    requestedByEmail: requester?.email || '',
+    reviewedByUserId: category.reviewedByUserId || null,
+    reviewedByName: reviewer?.name || '',
+    reviewedByEmail: reviewer?.email || '',
+    reviewedAt: category.reviewedAt || null,
+    rejectionReason: category.rejectionReason || '',
+    createdAt: category.createdAt || null,
+    updatedAt: category.updatedAt || null,
+  };
+};
+
+const resolveCategoryUsers = async (categories = []) => {
+  const ids = [
+    ...new Set(
+      categories
+        .flatMap((category) => [
+          category.requestedByUserId,
+          category.reviewedByUserId,
+        ])
+        .map((id) => String(id || '').trim())
+        .filter(Boolean)
+    ),
+  ];
+  const usersById = new Map();
+
+  await Promise.all(
+    ids.map(async (id) => {
+      const user = await findUserById(id);
+      if (user) {
+        usersById.set(id, {
+          name: user.name || '',
+          email: user.email || '',
+        });
+      }
+    })
+  );
+
+  return usersById;
+};
+
+const CATEGORY_STATUS_RANK = { pending: 0, rejected: 1, approved: 2 };
+
+const sortCategoriesForStaff = (categories = []) =>
+  [...categories].sort((a, b) => {
+    const rankDiff =
+      (CATEGORY_STATUS_RANK[a.status] ?? 3) -
+      (CATEGORY_STATUS_RANK[b.status] ?? 3);
+
+    return rankDiff !== 0
+      ? rankDiff
+      : String(a.name).localeCompare(String(b.name));
+  });
+
+// Validates the Add / Edit Product form against the approved categories stored
+// in MongoDB. Store fields are never taken from the browser.
+const parseProductPayload = (body = {}, allowedCategories = []) => {
   const name = String(body.name ?? '').trim();
   if (name.length < 2 || name.length > 100) {
     return { error: 'Product name must be between 2 and 100 characters.' };
   }
 
-  const category = String(body.category ?? '').trim();
-  if (!PRODUCT_CATEGORIES.includes(category)) {
+  const category = normalizeCategoryName(body.category ?? '');
+  if (!category) {
+    return { error: 'Please choose a category.' };
+  }
+  if (!Array.isArray(allowedCategories) || allowedCategories.length === 0) {
     return {
-      error: `Category must be one of: ${PRODUCT_CATEGORIES.join(', ')}.`,
+      error:
+        'No approved categories are available yet. Ask an admin to approve a category first.',
     };
+  }
+  if (!allowedCategories.includes(category)) {
+    return { error: 'Please choose an approved category.' };
   }
 
   const price = Number(body.price);
@@ -760,6 +947,474 @@ const parseProductPayload = (body = {}) => {
       description,
     },
   };
+};
+
+/* ---------- Stock lifecycle (ledger, atomic deduction, restore) ---------- */
+
+const toStockNumber = (value) => {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.floor(number) : 0;
+};
+
+// Append-only stock ledger. Every change to products.stock (order deduction,
+// cancellation restore, manual edit) is recorded here with the before/after
+// values, the order (when relevant) and the actor who caused it.
+const recordStockMovement = async ({
+  productId = null,
+  storeId = '',
+  productName = '',
+  orderId = null,
+  orderNumber = null,
+  type,
+  quantityDelta = 0,
+  previousStock = 0,
+  newStock = 0,
+  actorId = null,
+  actorRole = 'system',
+  note = '',
+  createdAt = new Date(),
+}) => {
+  await stockMovementsCollection.insertOne({
+    productId: productId ? String(productId) : null,
+    storeId: storeId || '',
+    productName: productName || '',
+    orderId: orderId ? String(orderId) : null,
+    orderNumber: orderNumber || null,
+    type,
+    quantityDelta: Number(quantityDelta) || 0,
+    previousStock: Number(previousStock) || 0,
+    newStock: Number(newStock) || 0,
+    actorId: actorId ? String(actorId) : null,
+    actorRole,
+    note: note || '',
+    createdAt,
+  });
+};
+
+// Atomically takes `quantity` units off one product. The stock >= quantity
+// filter means two checkouts can never sell the same last unit.
+const decrementProductStock = async (productId, quantity, now = new Date()) => {
+  const id = String(productId || '').trim();
+  const amount = toStockNumber(quantity);
+
+  if (!OBJECT_ID_PATTERN.test(id) || amount < 1) {
+    return { ok: false, reason: 'invalid' };
+  }
+
+  const previous = unwrapFindOneAndUpdate(
+    await productCollection.findOneAndUpdate(
+      { _id: new ObjectId(id), stock: { $gte: amount } },
+      { $inc: { stock: -amount }, $set: { updatedAt: now } },
+      { returnDocument: 'before' }
+    )
+  );
+
+  if (previous) {
+    const previousStock = toStockNumber(previous.stock);
+
+    return {
+      ok: true,
+      product: previous,
+      previousStock,
+      newStock: previousStock - amount,
+    };
+  }
+
+  const existing = await productCollection.findOne({ _id: new ObjectId(id) });
+
+  if (!existing) {
+    return { ok: false, reason: 'not_found' };
+  }
+
+  return {
+    ok: false,
+    reason: 'insufficient_stock',
+    product: existing,
+    available: toStockNumber(existing.stock),
+    previousStock: toStockNumber(existing.stock),
+  };
+};
+
+// Puts back stock reserved by reserveStockForOrder when the order itself could
+// not be saved. No ledger entries exist for these units yet.
+const releaseReservedStock = async (reserved = []) => {
+  for (const entry of reserved) {
+    await productCollection
+      .updateOne(
+        { _id: new ObjectId(entry.productId) },
+        { $inc: { stock: entry.quantity }, $set: { updatedAt: new Date() } }
+      )
+      .catch((error) => console.error('Reserved stock rollback error:', error));
+  }
+};
+
+// Decrements every line item. If any line cannot be reserved, the lines that
+// were already decremented are put back so an order never half-reserves stock.
+const reserveStockForOrder = async (items = [], now = new Date()) => {
+  const reserved = [];
+
+  for (const item of items) {
+    const quantity = toStockNumber(item?.quantity);
+    let result;
+
+    try {
+      result = await decrementProductStock(item?.productId, quantity, now);
+    } catch (error) {
+      console.error('Stock reservation error:', error);
+      result = { ok: false, reason: 'error' };
+    }
+
+    if (!result.ok) {
+      await releaseReservedStock(reserved);
+
+      return {
+        ok: false,
+        reason: result.reason,
+        item,
+        available: result.available,
+        product: result.product || null,
+      };
+    }
+
+    reserved.push({
+      productId: String(item.productId),
+      productName: result.product?.name || item.name || '',
+      storeId: result.product?.storeId || item.storeId || '',
+      quantity,
+      previousStock: result.previousStock,
+      newStock: result.newStock,
+    });
+  }
+
+  return { ok: true, reserved };
+};
+
+const logReservedStockMovements = async (
+  reserved = [],
+  { orderId, orderNumber, actorId, actorRole, note, now = new Date() }
+) => {
+  for (const entry of reserved) {
+    await recordStockMovement({
+      productId: entry.productId,
+      storeId: entry.storeId,
+      productName: entry.productName,
+      orderId,
+      orderNumber,
+      type: 'order',
+      quantityDelta: -entry.quantity,
+      previousStock: entry.previousStock,
+      newStock: entry.newStock,
+      actorId,
+      actorRole,
+      note,
+      createdAt: now,
+    });
+  }
+};
+
+// Counts one coupon redemption for an order, exactly once. The order flag is
+// claimed first so retries can never increment usedCount twice.
+const countCouponUsageForOrder = async (
+  orderId,
+  couponCode,
+  now = new Date()
+) => {
+  if (!OBJECT_ID_PATTERN.test(String(orderId || '')) || !couponCode) {
+    return false;
+  }
+
+  const claimed = unwrapFindOneAndUpdate(
+    await ordersCollection.findOneAndUpdate(
+      {
+        _id: new ObjectId(orderId),
+        couponCode,
+        couponUsageCounted: { $ne: true },
+        couponUsageReleasedAt: null,
+      },
+      {
+        $set: {
+          couponUsageCounted: true,
+          couponUsageCountedAt: now,
+          updatedAt: now,
+        },
+      },
+      { returnDocument: 'after' }
+    )
+  );
+
+  if (!claimed) return false;
+
+  try {
+    const result = await couponsCollection.updateOne(
+      { code: couponCode },
+      { $inc: { usedCount: 1 }, $set: { updatedAt: now } }
+    );
+
+    if (!result.matchedCount) {
+      // The coupon was deleted in the meantime
+      await ordersCollection.updateOne(
+        { _id: claimed._id },
+        {
+          $set: { couponUsageCounted: false, updatedAt: now },
+          $unset: { couponUsageCountedAt: '' },
+        }
+      );
+      return false;
+    }
+
+    return true;
+  } catch (error) {
+    await ordersCollection
+      .updateOne(
+        { _id: claimed._id, couponUsageReleasedAt: null },
+        {
+          $set: { couponUsageCounted: false },
+          $unset: { couponUsageCountedAt: '' },
+        }
+      )
+      .catch(() => {});
+    throw error;
+  }
+};
+
+const releaseCouponUsageForOrder = async (order, now = new Date()) => {
+  if (!order?._id || !order.couponCode) return false;
+
+  const claimed = unwrapFindOneAndUpdate(
+    await ordersCollection.findOneAndUpdate(
+      {
+        _id: order._id,
+        couponUsageCounted: true,
+        couponUsageReleasedAt: null,
+      },
+      { $set: { couponUsageReleasedAt: now, updatedAt: now } },
+      { returnDocument: 'before' }
+    )
+  );
+
+  if (!claimed) return false;
+
+  await couponsCollection.updateOne(
+    { code: claimed.couponCode, usedCount: { $gt: 0 } },
+    { $inc: { usedCount: -1 }, $set: { updatedAt: now } }
+  );
+
+  return true;
+};
+
+// Restores the stock deducted for an order, exactly once. Orders that were
+// created before stock tracking existed, or whose payment succeeded without
+// enough stock (stockIssue), have no stockDeductedAt date and are untouched.
+const restoreOrderStock = async (
+  order,
+  { actorId = null, actorRole = 'system', note = '' } = {},
+  now = new Date()
+) => {
+  if (!order?._id || !order.stockDeductedAt) return false;
+
+  const claimed = unwrapFindOneAndUpdate(
+    await ordersCollection.findOneAndUpdate(
+      {
+        _id: order._id,
+        stockDeductedAt: { $type: 'date' },
+        stockRestoredAt: null,
+      },
+      { $set: { stockRestoredAt: now, updatedAt: now } },
+      { returnDocument: 'before' }
+    )
+  );
+
+  if (!claimed) return false;
+
+  const items = Array.isArray(claimed.items) ? claimed.items : [];
+
+  for (const item of items) {
+    const productId = String(item?.productId || '').trim();
+    const quantity = toStockNumber(item?.quantity);
+
+    if (!OBJECT_ID_PATTERN.test(productId) || quantity < 1) continue;
+
+    const previous = unwrapFindOneAndUpdate(
+      await productCollection.findOneAndUpdate(
+        { _id: new ObjectId(productId) },
+        { $inc: { stock: quantity }, $set: { updatedAt: now } },
+        { returnDocument: 'before' }
+      )
+    );
+
+    // Deleted products have nothing left to restore
+    if (!previous) continue;
+
+    const previousStock = toStockNumber(previous.stock);
+
+    await recordStockMovement({
+      productId,
+      storeId: previous.storeId || claimed.storeId || item.storeId || '',
+      productName: previous.name || item.name || '',
+      orderId: claimed._id,
+      orderNumber: claimed.orderNumber || null,
+      type: 'restore',
+      quantityDelta: quantity,
+      previousStock,
+      newStock: previousStock + quantity,
+      actorId,
+      actorRole,
+      note: note || 'Stock restored because the order was cancelled',
+      createdAt: now,
+    });
+  }
+
+  return true;
+};
+
+// Cancelling an order does both reversals: stock goes back to the products and
+// a counted coupon redemption is released. Both steps are idempotent.
+const restoreOrderStockAndCoupon = async (order, context = {}) => {
+  const now = new Date();
+  const stockRestored = await restoreOrderStock(order, context, now);
+  const couponReleased = await releaseCouponUsageForOrder(order, now);
+
+  return { stockRestored, couponReleased };
+};
+
+// Online payments reserve stock when the payment is first validated as paid.
+// If the stock ran out while the shopper was on the gateway, the shortage is
+// recorded on the order (stockIssue) and nothing is left half-deducted.
+const reserveStockOnOnlinePaymentSuccess = async (order, now = new Date()) => {
+  if (order.stockDeductedAt || order.stockIssue === true) return order;
+
+  const reservation = await reserveStockForOrder(order.items || [], now);
+
+  if (!reservation.ok) {
+    const failedItem = reservation.item || {};
+    const available = toStockNumber(reservation.available);
+    const reason =
+      reservation.reason === 'not_found'
+        ? `${failedItem.name || 'A product'} in this order is no longer available.`
+        : reservation.reason === 'insufficient_stock'
+          ? `Only ${available} left in stock for ${failedItem.name || 'a product'} when payment completed.`
+          : 'Stock could not be reserved for this order.';
+
+    const updated = unwrapFindOneAndUpdate(
+      await ordersCollection.findOneAndUpdate(
+        { _id: order._id, stockDeductedAt: null },
+        {
+          $set: {
+            stockIssue: true,
+            stockIssueAt: now,
+            stockIssueReason: reason,
+            stockDeductedAt: null,
+            stockRestoredAt: null,
+            updatedAt: now,
+          },
+        },
+        { returnDocument: 'after' }
+      )
+    );
+
+    await recordStockMovement({
+      productId: failedItem.productId || null,
+      storeId: failedItem.storeId || order.storeId || '',
+      productName: failedItem.name || '',
+      orderId: order._id,
+      orderNumber: order.orderNumber || null,
+      type: 'stock_shortage',
+      quantityDelta: 0,
+      previousStock: available,
+      newStock: available,
+      actorId: order.userId || null,
+      actorRole: 'system',
+      note: `Paid order could not reserve stock: ${reason}`,
+      createdAt: now,
+    }).catch((error) => console.error('Stock shortage log error:', error));
+
+    return updated || order;
+  }
+
+  let claimed;
+
+  try {
+    claimed = unwrapFindOneAndUpdate(
+      await ordersCollection.findOneAndUpdate(
+        {
+          _id: order._id,
+          stockDeductedAt: null,
+          stockRestoredAt: null,
+          stockIssue: { $ne: true },
+        },
+        {
+          $set: {
+            stockDeductedAt: now,
+            stockRestoredAt: null,
+            stockIssue: false,
+            stockIssueAt: null,
+            stockIssueReason: '',
+            updatedAt: now,
+          },
+        },
+        { returnDocument: 'after' }
+      )
+    );
+  } catch (error) {
+    await releaseReservedStock(reservation.reserved);
+    throw error;
+  }
+
+  if (!claimed) {
+    // The order changed underneath us: give the reserved units back
+    await releaseReservedStock(reservation.reserved);
+    return ordersCollection.findOne({ _id: order._id });
+  }
+
+  await logReservedStockMovements(reservation.reserved, {
+    orderId: claimed._id,
+    orderNumber: claimed.orderNumber,
+    actorId: claimed.userId || null,
+    actorRole: 'system',
+    note: 'Stock deducted after successful online payment',
+    now,
+  }).catch((error) => console.error('Stock movement log error:', error));
+
+  return claimed;
+};
+
+// Confirmed orders empty the shopper's saved cart on the server as well, so a
+// closed tab or a second device can never re-order the same items.
+const clearCartForUser = async (userId, now = new Date()) => {
+  const id = String(userId || '').trim();
+  if (!id) return false;
+
+  const result = await cartsCollection.updateOne(
+    { userId: id },
+    { $set: { items: [], updatedAt: now } }
+  );
+
+  return result.matchedCount > 0;
+};
+
+// Manual stock edits from the product forms are logged with the same ledger.
+const logManualStockAdjustment = async ({
+  product,
+  previousStock,
+  newStock,
+  actorId,
+  actorRole,
+  note,
+}) => {
+  if (previousStock === newStock) return;
+
+  await recordStockMovement({
+    productId: product._id,
+    storeId: product.storeId || '',
+    productName: product.name || '',
+    type: 'manual_adjustment',
+    quantityDelta: newStock - previousStock,
+    previousStock,
+    newStock,
+    actorId,
+    actorRole,
+    note,
+  });
 };
 
 const isCouponExpired = (coupon, now = new Date()) => {
@@ -1151,6 +1806,27 @@ app.get('/products', async (req, res) => {
   }
 });
 
+// Public list of approved categories for the storefront (home aisle strip and
+// shop filters). Pending or rejected requests are never exposed here.
+app.get('/api/categories', async (req, res) => {
+  try {
+    const categories = await categoriesCollection
+      .find({ status: 'approved' }, { projection: { name: 1 } })
+      .sort({ name: 1, _id: 1 })
+      .toArray();
+
+    res.json({
+      categories: categories.map((category) => ({
+        _id: category._id.toString(),
+        name: category.name,
+      })),
+    });
+  } catch (error) {
+    console.error('Categories error:', error);
+    res.status(500).json({ message: 'Failed to load categories' });
+  }
+});
+
 // Uploads one image file (multipart field "image") to imgbb and returns its URL.
 // Used for profile pictures and product images so the browser never sees the API key.
 // Sign-up needs to upload a profile photo before an account exists, so a
@@ -1247,7 +1923,7 @@ app.get('/api/manager/products', requireAuth, requireRole('manager'), async (req
     res.json({
       store,
       products,
-      categories: PRODUCT_CATEGORIES,
+      categories: await getApprovedCategoryNames(),
       lowStockThreshold: LOW_STOCK_THRESHOLD,
     });
   } catch (error) {
@@ -1256,11 +1932,147 @@ app.get('/api/manager/products', requireAuth, requireRole('manager'), async (req
   }
 });
 
+/* ---------- Store manager: categories (request → admin approval) ---------- */
+
+app.get('/api/manager/categories', requireAuth, requireRole('manager'), async (req, res) => {
+  try {
+    const userId = req.authUser._id.toString();
+    const categories = await categoriesCollection
+      .find({ $or: [{ status: 'approved' }, { requestedByUserId: userId }] })
+      .toArray();
+    const usersById = await resolveCategoryUsers(categories);
+    const sorted = sortCategoriesForStaff(categories);
+
+    res.json({
+      categories: sorted.map((category) => toCategoryDto(category, usersById)),
+      summary: {
+        approved: categories.filter(
+          (category) => category.status === 'approved'
+        ).length,
+        pending: categories.filter(
+          (category) =>
+            category.status === 'pending' &&
+            category.requestedByUserId === userId
+        ).length,
+        rejected: categories.filter(
+          (category) =>
+            category.status === 'rejected' &&
+            category.requestedByUserId === userId
+        ).length,
+      },
+    });
+  } catch (error) {
+    console.error('Manager categories error:', error);
+    res.status(500).json({ message: 'Failed to load categories' });
+  }
+});
+
+// A store manager asks the admin to publish a new category. The category only
+// appears on the storefront and in product forms after an admin approves it.
+app.post('/api/manager/categories', requireAuth, requireRole('manager'), async (req, res) => {
+  try {
+    const parsed = parseCategoryName(req.body?.name);
+    if (parsed.error) {
+      return res.status(400).json({ message: parsed.error });
+    }
+
+    const userId = req.authUser._id.toString();
+    const now = new Date();
+    const existing = await categoriesCollection.findOne({
+      nameKey: parsed.nameKey,
+    });
+
+    if (existing) {
+      if (existing.status === 'approved') {
+        return res.status(409).json({
+          message: `"${existing.name}" is already an approved category.`,
+        });
+      }
+
+      if (existing.status === 'pending') {
+        return res.status(409).json({
+          message: `"${existing.name}" is already waiting for admin approval.`,
+        });
+      }
+
+      // A rejected category can be requested again; it reopens as pending.
+      const reopened = unwrapFindOneAndUpdate(
+        await categoriesCollection.findOneAndUpdate(
+          { _id: existing._id, status: 'rejected' },
+          {
+            $set: {
+              name: parsed.name,
+              status: 'pending',
+              requestedByUserId: userId,
+              reviewedByUserId: null,
+              reviewedAt: null,
+              rejectionReason: '',
+              updatedAt: now,
+            },
+          },
+          { returnDocument: 'after' }
+        )
+      );
+
+      if (!reopened) {
+        return res.status(409).json({
+          message:
+            'This category request was just updated. Please refresh and try again.',
+        });
+      }
+
+      const usersById = await resolveCategoryUsers([reopened]);
+
+      return res.status(200).json({
+        message: `Category "${reopened.name}" was resubmitted for admin approval.`,
+        category: toCategoryDto(reopened, usersById),
+      });
+    }
+
+    const category = {
+      name: parsed.name,
+      nameKey: parsed.nameKey,
+      slug: await makeCategorySlug(parsed.name),
+      status: 'pending',
+      requestedByUserId: userId,
+      reviewedByUserId: null,
+      reviewedAt: null,
+      rejectionReason: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    try {
+      const result = await categoriesCollection.insertOne(category);
+      category._id = result.insertedId;
+    } catch (error) {
+      if (error?.code === 11000) {
+        return res.status(409).json({
+          message: `"${parsed.name}" is already waiting for admin approval.`,
+        });
+      }
+      throw error;
+    }
+
+    const usersById = await resolveCategoryUsers([category]);
+
+    res.status(201).json({
+      message: `Category "${category.name}" was sent to the admin for approval.`,
+      category: toCategoryDto(category, usersById),
+    });
+  } catch (error) {
+    console.error('Request category error:', error);
+    res
+      .status(500)
+      .json({ message: 'Failed to submit the category request. Please try again.' });
+  }
+});
+
 // Adds a product to the signed-in manager's store (store details come from the user)
 app.post('/api/products', requireAuth, requireRole('manager'), async (req, res) => {
   try {
     const body = req.body || {};
-    const parsed = parseProductPayload(body);
+    const parsed = parseProductPayload(body, await getApprovedCategoryNames());
     if (parsed.error) {
       return res.status(400).json({ message: parsed.error });
     }
@@ -1278,10 +2090,20 @@ app.post('/api/products', requireAuth, requireRole('manager'), async (req, res) 
       updatedAt: now,
     };
     const result = await productCollection.insertOne(product);
+    const savedProduct = { _id: result.insertedId, ...product };
+
+    await logManualStockAdjustment({
+      product: savedProduct,
+      previousStock: 0,
+      newStock: savedProduct.stock,
+      actorId: req.authUser._id.toString(),
+      actorRole: 'manager',
+      note: 'Initial stock set when the product was added',
+    }).catch((error) => console.error('Stock adjustment log error:', error));
 
     res.status(201).json({
       message: 'Product added successfully.',
-      product: { _id: result.insertedId, ...product },
+      product: savedProduct,
     });
   } catch (error) {
     console.error('Add product error:', error);
@@ -1307,7 +2129,7 @@ app.put('/api/products/:id', requireAuth, requireRole('manager'), async (req, re
       return res.status(404).json({ message: 'Product not found in your store.' });
     }
 
-    const parsed = parseProductPayload(body);
+    const parsed = parseProductPayload(body, await getApprovedCategoryNames());
     if (parsed.error) {
       return res.status(400).json({ message: parsed.error });
     }
@@ -1316,6 +2138,15 @@ app.put('/api/products/:id', requireAuth, requireRole('manager'), async (req, re
     const updates = { ...parsed.values, updatedAt };
 
     await productCollection.updateOne({ _id: existing._id }, { $set: updates });
+
+    await logManualStockAdjustment({
+      product: { ...existing, ...updates },
+      previousStock: toStockNumber(existing.stock),
+      newStock: updates.stock,
+      actorId: req.authUser._id.toString(),
+      actorRole: 'manager',
+      note: 'Stock updated from the manager product form',
+    }).catch((error) => console.error('Stock adjustment log error:', error));
 
     res.json({
       message: 'Product updated successfully.',
@@ -1606,9 +2437,32 @@ app.patch('/api/manager/orders/:id/status', requireAuth, requireRole('manager'),
       );
     }
 
+    // Cancelling gives back any stock deducted for the order and releases a
+    // counted coupon. Both steps are idempotent, so paid and COD orders are
+    // reconciled the same way while unpaid online orders have nothing to undo.
+    let orderForResponse = updatedOrder;
+
+    if (nextStatus === 'Cancelled') {
+      try {
+        const reconciliation = await restoreOrderStockAndCoupon(updatedOrder, {
+          actorId: req.authUser._id.toString(),
+          actorRole: 'manager',
+          note: 'Stock restored because the store manager cancelled the order',
+        });
+
+        if (reconciliation.stockRestored || reconciliation.couponReleased) {
+          orderForResponse =
+            (await ordersCollection.findOne({ _id: updatedOrder._id })) ||
+            updatedOrder;
+        }
+      } catch (error) {
+        console.error('Order cancellation reconciliation error:', error);
+      }
+    }
+
     res.json({
       message: `${orderLabel} marked as ${nextStatus.toLowerCase()}.`,
-      order: updatedOrder,
+      order: orderForResponse,
     });
   } catch (error) {
     console.error('Update order status error:', error);
@@ -2244,6 +3098,18 @@ app.patch('/api/customers/orders/:id/cancel', requireAuth, requireRole('customer
           },
         }
       );
+    }
+
+    // COD orders already reserved stock and possibly counted a coupon, so a
+    // customer cancellation puts the stock back and releases the coupon once.
+    try {
+      await restoreOrderStockAndCoupon(order, {
+        actorId: userId,
+        actorRole: 'customer',
+        note: 'Stock restored because the customer cancelled the order',
+      });
+    } catch (error) {
+      console.error('Order cancellation reconciliation error:', error);
     }
 
     const updatedOrder = await ordersCollection.findOne({ _id: order._id });
@@ -2929,12 +3795,119 @@ app.get('/api/admin/products', requireAuth, requireRole('admin'), async (req, re
     res.json({
       products,
       stores,
-      categories: PRODUCT_CATEGORIES,
+      categories: await getApprovedCategoryNames(),
       lowStockThreshold: LOW_STOCK_THRESHOLD,
     });
   } catch (error) {
     console.error('Admin products error:', error);
     res.status(500).json({ message: 'Failed to load products' });
+  }
+});
+
+/* ---------- Admin: categories (review manager requests) ---------- */
+
+app.get('/api/admin/categories', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const categories = await categoriesCollection.find({}).toArray();
+    const usersById = await resolveCategoryUsers(categories);
+    const sorted = sortCategoriesForStaff(categories);
+
+    res.json({
+      categories: sorted.map((category) => toCategoryDto(category, usersById)),
+      summary: {
+        total: categories.length,
+        approved: categories.filter(
+          (category) => category.status === 'approved'
+        ).length,
+        pending: categories.filter(
+          (category) => category.status === 'pending'
+        ).length,
+        rejected: categories.filter(
+          (category) => category.status === 'rejected'
+        ).length,
+      },
+    });
+  } catch (error) {
+    console.error('Admin categories error:', error);
+    res.status(500).json({ message: 'Failed to load categories' });
+  }
+});
+
+// Approves or rejects a pending category request. Approved categories become
+// usable immediately in product forms and on the storefront.
+app.patch('/api/admin/categories/:id/review', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const categoryId = String(req.params.id || '').trim();
+    if (!OBJECT_ID_PATTERN.test(categoryId)) {
+      return res.status(400).json({ message: 'Invalid category id' });
+    }
+
+    const decision = String(req.body?.decision || '').trim().toLowerCase();
+    if (decision !== 'approved' && decision !== 'rejected') {
+      return res.status(400).json({
+        message: 'Choose whether to approve or reject this category request.',
+      });
+    }
+
+    const reason = normalizeCategoryName(req.body?.reason ?? '');
+    if (reason.length > CATEGORY_REJECTION_REASON_MAX) {
+      return res.status(400).json({
+        message: `Rejection reason cannot be longer than ${CATEGORY_REJECTION_REASON_MAX} characters.`,
+      });
+    }
+
+    const existing = await categoriesCollection.findOne({
+      _id: new ObjectId(categoryId),
+    });
+
+    if (!existing) {
+      return res.status(404).json({ message: 'Category not found' });
+    }
+
+    if (existing.status !== 'pending') {
+      return res.status(409).json({
+        message: `"${existing.name}" has already been ${existing.status === 'approved' ? 'approved' : 'rejected'}.`,
+      });
+    }
+
+    const now = new Date();
+    const updated = unwrapFindOneAndUpdate(
+      await categoriesCollection.findOneAndUpdate(
+        { _id: existing._id, status: 'pending' },
+        {
+          $set: {
+            status: decision,
+            reviewedByUserId: req.authUser._id.toString(),
+            reviewedAt: now,
+            rejectionReason: decision === 'rejected' ? reason : '',
+            updatedAt: now,
+          },
+        },
+        { returnDocument: 'after' }
+      )
+    );
+
+    if (!updated) {
+      return res.status(409).json({
+        message:
+          'This category request was just reviewed somewhere else. Please refresh and try again.',
+      });
+    }
+
+    const usersById = await resolveCategoryUsers([updated]);
+
+    res.json({
+      message:
+        decision === 'approved'
+          ? `Category "${updated.name}" is now approved and available for products.`
+          : `Category "${updated.name}" was rejected.`,
+      category: toCategoryDto(updated, usersById),
+    });
+  } catch (error) {
+    console.error('Review category error:', error);
+    res
+      .status(500)
+      .json({ message: 'Failed to review the category request. Please try again.' });
   }
 });
 
@@ -2952,7 +3925,7 @@ app.post('/api/admin/products', requireAuth, requireRole('admin'), async (req, r
       });
     }
 
-    const parsed = parseProductPayload(body);
+    const parsed = parseProductPayload(body, await getApprovedCategoryNames());
     if (parsed.error) {
       return res.status(400).json({ message: parsed.error });
     }
@@ -2969,10 +3942,20 @@ app.post('/api/admin/products', requireAuth, requireRole('admin'), async (req, r
       updatedAt: now,
     };
     const result = await productCollection.insertOne(product);
+    const savedProduct = { _id: result.insertedId, ...product };
+
+    await logManualStockAdjustment({
+      product: savedProduct,
+      previousStock: 0,
+      newStock: savedProduct.stock,
+      actorId: req.authUser._id.toString(),
+      actorRole: 'admin',
+      note: 'Initial stock set when the product was added',
+    }).catch((error) => console.error('Stock adjustment log error:', error));
 
     res.status(201).json({
       message: 'Product added successfully.',
-      product: { _id: result.insertedId, ...product },
+      product: savedProduct,
     });
   } catch (error) {
     console.error('Admin add product error:', error);
@@ -3017,7 +4000,7 @@ app.put('/api/admin/products/:id', requireAuth, requireRole('admin'), async (req
       }
     }
 
-    const parsed = parseProductPayload(body);
+    const parsed = parseProductPayload(body, await getApprovedCategoryNames());
     if (parsed.error) {
       return res.status(400).json({ message: parsed.error });
     }
@@ -3031,6 +4014,15 @@ app.put('/api/admin/products/:id', requireAuth, requireRole('admin'), async (req
     }
 
     await productCollection.updateOne({ _id: existing._id }, { $set: updates });
+
+    await logManualStockAdjustment({
+      product: { ...existing, ...updates },
+      previousStock: toStockNumber(existing.stock),
+      newStock: updates.stock,
+      actorId: req.authUser._id.toString(),
+      actorRole: 'admin',
+      note: 'Stock updated from the admin product form',
+    }).catch((error) => console.error('Stock adjustment log error:', error));
 
     res.json({
       message: 'Product updated successfully.',
@@ -3824,16 +4816,60 @@ const finalizePaymentOutcome = async ({
     }
   );
 
-  // A successful payment consumes one use of the coupon. This runs once
-  // because only the first update that moves the order to Paid wins above.
-  if (outcome === 'success' && updatedOrder.couponCode) {
-    await couponsCollection.updateOne(
-      { code: updatedOrder.couponCode },
-      { $inc: { usedCount: 1 }, $set: { updatedAt: now } }
-    );
+  let finalOrder = updatedOrder;
+
+  // Everything below runs only for the single update that moved the order to
+  // Paid (changed === true above), so each side effect happens exactly once.
+  if (outcome === 'success') {
+    // Online orders take their stock now. If another shopper bought the last
+    // units while this payment was pending, the shortage is recorded on the
+    // paid order (stockIssue) instead of failing the confirmed payment.
+    try {
+      finalOrder = await reserveStockOnOnlinePaymentSuccess(updatedOrder, now);
+    } catch (error) {
+      console.error('Online payment stock deduction error:', error);
+      finalOrder =
+        unwrapFindOneAndUpdate(
+          await ordersCollection
+            .findOneAndUpdate(
+              { _id: updatedOrder._id, stockDeductedAt: null },
+              {
+                $set: {
+                  stockIssue: true,
+                  stockIssueAt: now,
+                  stockIssueReason:
+                    'Stock deduction failed while confirming the payment.',
+                  updatedAt: now,
+                },
+              },
+              { returnDocument: 'after' }
+            )
+            .catch(() => null)
+        ) || updatedOrder;
+    }
+
+    // A successful payment consumes one use of the coupon (counted once).
+    if (finalOrder?.couponCode) {
+      try {
+        await countCouponUsageForOrder(
+          finalOrder._id.toString(),
+          finalOrder.couponCode,
+          now
+        );
+      } catch (error) {
+        console.error('Coupon usage update error:', error);
+      }
+    }
+
+    // The confirmed order empties the saved cart on the server as well.
+    if (finalOrder?.userId) {
+      await clearCartForUser(finalOrder.userId, now).catch((error) =>
+        console.error('Cart clear error:', error)
+      );
+    }
   }
 
-  return { order: updatedOrder, changed: true };
+  return { order: finalOrder, changed: true };
 };
 
 const findOrderByTransactionId = async (transactionId) => {
@@ -4293,11 +5329,36 @@ app.post('/api/payments/initiate', requireAuth, requireRole('customer'), async (
     }
 
     const orderNumber = await getNextOrderNumber();
+    const orderUserId = user._id.toString();
+
+    // Cash on Delivery orders reserve stock right away, before the order is
+    // saved. Online orders reserve stock only after SSLCommerz confirms the
+    // payment (see finalizePaymentOutcome), so an abandoned payment never holds
+    // stock and can never oversell elsewhere.
+    let codReservation = null;
+
+    if (isCashOnDelivery) {
+      codReservation = await reserveStockForOrder(orderItems, now);
+
+      if (!codReservation.ok) {
+        const failedItem = codReservation.item || {};
+        const available = toStockNumber(codReservation.available);
+
+        return res.status(400).json({
+          message:
+            codReservation.reason === 'not_found'
+              ? `${failedItem.name || 'One of the products'} is no longer available. Please review your cart.`
+              : available > 0
+                ? `Only ${available} left in stock for ${failedItem.name || 'a product'}. Please update your cart quantity.`
+                : `${failedItem.name || 'A product'} is out of stock. Please remove it from your cart.`,
+        });
+      }
+    }
 
     // One order per checkout, even when the cart spans several stores
     const orderDoc = {
       orderNumber,
-      userId: user._id.toString(),
+      userId: orderUserId,
       customerName,
       customerEmail: user.email || '',
       contactNumber,
@@ -4321,13 +5382,33 @@ app.post('/api/payments/initiate', requireAuth, requireRole('customer'), async (
       paidAt: null,
       cancelledAt: null,
       cancelReason: null,
+      // Stock & coupon reconciliation flags (see restoreOrderStock / releaseCouponUsageForOrder)
+      stockDeductedAt: isCashOnDelivery ? now : null,
+      stockRestoredAt: null,
+      stockIssue: false,
+      stockIssueAt: null,
+      stockIssueReason: '',
+      couponUsageCounted: false,
+      couponUsageCountedAt: null,
+      couponUsageReleasedAt: null,
       status: 'Pending',
       createdAt: now,
       updatedAt: now,
       isSample: false,
     };
 
-    const orderResult = await ordersCollection.insertOne(orderDoc);
+    let orderResult;
+
+    try {
+      orderResult = await ordersCollection.insertOne(orderDoc);
+    } catch (error) {
+      // The order was not saved, so give back any stock reserved for it
+      if (codReservation) {
+        await releaseReservedStock(codReservation.reserved);
+      }
+      throw error;
+    }
+
     const orderId = orderResult.insertedId.toString();
 
     try {
@@ -4335,7 +5416,7 @@ app.post('/api/payments/initiate', requireAuth, requireRole('customer'), async (
         transactionId,
         orderId,
         orderNumber,
-        userId: user._id.toString(),
+        userId: orderUserId,
         customerName,
         customerEmail: user.email || '',
         storeId: primaryItem.storeId,
@@ -4354,21 +5435,42 @@ app.post('/api/payments/initiate', requireAuth, requireRole('customer'), async (
       });
     } catch (error) {
       // No transaction row means the order can't be tracked, so roll it back
+      // together with any stock it had reserved.
       console.error('Transaction insert error:', error);
       await ordersCollection
         .deleteOne({ _id: orderResult.insertedId })
         .catch(() => {});
+      if (codReservation) {
+        await releaseReservedStock(codReservation.reserved);
+      }
       return res
         .status(500)
         .json({ message: 'Failed to place your order. Please try again.' });
     }
 
-    // Cash on Delivery is finalised right away, so the coupon counts as used.
-    // Online payments count the coupon only after SSLCommerz validation succeeds.
-    if (coupon && isCashOnDelivery) {
-      await couponsCollection.updateOne(
-        { _id: coupon._id },
-        { $inc: { usedCount: 1 }, $set: { updatedAt: now } }
+    // Cash on Delivery is finalised right away: record the stock movements,
+    // count the coupon once, and clear the saved cart on the server.
+    // Online payments do all three only after SSLCommerz validation succeeds.
+    if (isCashOnDelivery) {
+      await logReservedStockMovements(codReservation.reserved, {
+        orderId,
+        orderNumber,
+        actorId: orderUserId,
+        actorRole: 'customer',
+        note: 'Stock reserved for Cash on Delivery order',
+        now,
+      }).catch((error) => console.error('Stock movement log error:', error));
+
+      if (coupon) {
+        try {
+          await countCouponUsageForOrder(orderId, coupon.code, now);
+        } catch (error) {
+          console.error('Coupon usage update error:', error);
+        }
+      }
+
+      await clearCartForUser(orderUserId, now).catch((error) =>
+        console.error('Cart clear error:', error)
       );
     }
 
@@ -4771,9 +5873,18 @@ try {
 }
 
 try {
+  await ensureCategoriesSeeded();
+} catch (error) {
+  console.error('Category catalog check failed:', error);
+}
+
+try {
   await Promise.all([
     cartsCollection.createIndex({ userId: 1 }, { unique: true }),
     wishlistsCollection.createIndex({ userId: 1 }, { unique: true }),
+    stockMovementsCollection.createIndex({ productId: 1, createdAt: -1 }),
+    stockMovementsCollection.createIndex({ orderId: 1 }),
+    stockMovementsCollection.createIndex({ createdAt: -1 }),
   ]);
 } catch (error) {
   console.error('Shopper storage index check failed:', error);

@@ -94,6 +94,7 @@ const COUPON_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_COUPON_USAGE_LIMIT = 1000000;
 const INACTIVE_ACCOUNT_MESSAGE =
   'This account has been deactivated. Please contact an administrator.';
+const MAX_CART_QUANTITY = 99;
 
 // Image uploads are stored on imgbb (the API key stays here on the server)
 const IMGBB_UPLOAD_URL = 'https://api.imgbb.com/1/upload';
@@ -139,6 +140,8 @@ const couponsCollection = db.collection('coupons');
 const transactionsCollection = db.collection('transactions');
 const countersCollection = db.collection('counters');
 const storesCollection = db.collection('stores');
+const cartsCollection = db.collection('carts');
+const wishlistsCollection = db.collection('wishlists');
 
 /* ---------- Shared helpers ---------- */
 
@@ -1612,6 +1615,327 @@ app.patch('/api/manager/orders/:id/status', requireAuth, requireRole('manager'),
     res
       .status(500)
       .json({ message: 'Failed to update order status. Please try again.' });
+  }
+});
+
+/* ---------- Shopper cart & wishlist (stored in MongoDB per account) ---------- */
+
+const parseProductId = (value) => {
+  const id = String(value || '').trim();
+  return OBJECT_ID_PATTERN.test(id) ? id : '';
+};
+
+// Cart rows only store { productId, quantity }. Product name, price, stock and
+// store details are always read live from the products collection so the cart
+// can never show stale prices or stock.
+const buildCartPayload = async (userId) => {
+  const cart = await cartsCollection.findOne({ userId });
+  const storedItems = Array.isArray(cart?.items) ? cart.items : [];
+  const productIds = [
+    ...new Set(storedItems.map((item) => parseProductId(item?.productId)).filter(Boolean)),
+  ];
+
+  if (productIds.length === 0) {
+    return { items: [] };
+  }
+
+  const products = await productCollection
+    .find({ _id: { $in: productIds.map((id) => new ObjectId(id)) } })
+    .toArray();
+  const productsById = new Map(
+    products.map((product) => [product._id.toString(), product])
+  );
+
+  const items = [];
+
+  for (const stored of storedItems) {
+    const productId = parseProductId(stored?.productId);
+    const product = productsById.get(productId);
+
+    // Deleted products simply drop out of the cart
+    if (!product) continue;
+
+    const stock = Number(product.stock) || 0;
+    const requested = Math.max(
+      1,
+      Math.floor(Number(stored?.quantity) || 1)
+    );
+    const quantity =
+      stock > 0
+        ? Math.min(requested, stock, MAX_CART_QUANTITY)
+        : 1;
+
+    items.push({
+      _id: productId,
+      name: product.name || '',
+      storeName: product.storeName || 'GreenBasket Store',
+      category: product.category || '',
+      unit: product.unit || 'each',
+      image: product.image || '',
+      price: roundMoney(getFinalPrice(product)),
+      stock,
+      quantity,
+    });
+  }
+
+  return { items };
+};
+
+const buildWishlistPayload = async (userId) => {
+  const wishlist = await wishlistsCollection.findOne({ userId });
+  const productIds = [
+    ...new Set(
+      (Array.isArray(wishlist?.productIds) ? wishlist.productIds : [])
+        .map((id) => parseProductId(id))
+        .filter(Boolean)
+    ),
+  ];
+
+  return { productIds };
+};
+
+app.get('/api/cart', requireAuth, async (req, res) => {
+  try {
+    const userId = req.authUser._id.toString();
+    res.json(await buildCartPayload(userId));
+  } catch (error) {
+    console.error('Cart load error:', error);
+    res.status(500).json({ message: 'Failed to load your cart. Please try again.' });
+  }
+});
+
+app.post('/api/cart/items', requireAuth, async (req, res) => {
+  try {
+    const userId = req.authUser._id.toString();
+    const productId = parseProductId(req.body?.productId);
+
+    if (!productId) {
+      return res.status(400).json({ message: 'Invalid product id.' });
+    }
+
+    const product = await productCollection.findOne({
+      _id: new ObjectId(productId),
+    });
+
+    if (!product) {
+      return res
+        .status(404)
+        .json({ message: 'This product is no longer available.' });
+    }
+
+    if ((Number(product.stock) || 0) <= 0) {
+      return res.status(400).json({ message: `${product.name} is out of stock.` });
+    }
+
+    const now = new Date();
+    const cart = await cartsCollection.findOne({ userId });
+    const alreadyInCart = Array.isArray(cart?.items)
+      ? cart.items.some((item) => String(item.productId) === productId)
+      : false;
+
+    // A product is added once; its quantity is changed from the cart page.
+    if (!alreadyInCart) {
+      await cartsCollection.updateOne(
+        { userId },
+        {
+          $push: { items: { productId, quantity: 1 } },
+          $set: { updatedAt: now },
+          $setOnInsert: { createdAt: now },
+        },
+        { upsert: true }
+      );
+    }
+
+    const payload = await buildCartPayload(userId);
+    res.status(201).json({
+      message: `${product.name} added to cart.`,
+      ...payload,
+    });
+  } catch (error) {
+    console.error('Cart add error:', error);
+    res.status(500).json({ message: 'Failed to add this item to your cart.' });
+  }
+});
+
+app.patch('/api/cart/items/:productId', requireAuth, async (req, res) => {
+  try {
+    const userId = req.authUser._id.toString();
+    const productId = parseProductId(req.params.productId);
+
+    if (!productId) {
+      return res.status(400).json({ message: 'Invalid product id.' });
+    }
+
+    const requested = Number(req.body?.quantity);
+
+    if (
+      !Number.isInteger(requested) ||
+      requested < 1 ||
+      requested > MAX_CART_QUANTITY
+    ) {
+      return res.status(400).json({
+        message: `Quantity must be a whole number between 1 and ${MAX_CART_QUANTITY}.`,
+      });
+    }
+
+    const product = await productCollection.findOne({
+      _id: new ObjectId(productId),
+    });
+
+    if (!product) {
+      return res
+        .status(404)
+        .json({ message: 'This product is no longer available.' });
+    }
+
+    const stock = Number(product.stock) || 0;
+
+    if (stock <= 0) {
+      return res.status(400).json({ message: `${product.name} is out of stock.` });
+    }
+
+    const quantity = Math.min(requested, stock);
+    const result = await cartsCollection.updateOne(
+      { userId, 'items.productId': productId },
+      {
+        $set: {
+          'items.$.quantity': quantity,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res
+        .status(404)
+        .json({ message: 'This item is no longer in your cart.' });
+    }
+
+    const payload = await buildCartPayload(userId);
+    res.json({ message: `${product.name} quantity updated.`, ...payload });
+  } catch (error) {
+    console.error('Cart quantity update error:', error);
+    res
+      .status(500)
+      .json({ message: 'Failed to update this item in your cart.' });
+  }
+});
+
+app.delete('/api/cart/items/:productId', requireAuth, async (req, res) => {
+  try {
+    const userId = req.authUser._id.toString();
+    const productId = parseProductId(req.params.productId);
+
+    if (!productId) {
+      return res.status(400).json({ message: 'Invalid product id.' });
+    }
+
+    await cartsCollection.updateOne(
+      { userId },
+      {
+        $pull: { items: { productId } },
+        $set: { updatedAt: new Date() },
+      }
+    );
+
+    const payload = await buildCartPayload(userId);
+    res.json({ message: 'Item removed from cart.', ...payload });
+  } catch (error) {
+    console.error('Cart item removal error:', error);
+    res.status(500).json({ message: 'Failed to remove this item from your cart.' });
+  }
+});
+
+app.delete('/api/cart', requireAuth, async (req, res) => {
+  try {
+    const userId = req.authUser._id.toString();
+
+    await cartsCollection.updateOne(
+      { userId },
+      { $set: { items: [], updatedAt: new Date() } }
+    );
+
+    res.json({ message: 'Cart cleared.', items: [] });
+  } catch (error) {
+    console.error('Cart clear error:', error);
+    res.status(500).json({ message: 'Failed to clear your cart.' });
+  }
+});
+
+app.get('/api/wishlist', requireAuth, async (req, res) => {
+  try {
+    const userId = req.authUser._id.toString();
+    res.json(await buildWishlistPayload(userId));
+  } catch (error) {
+    console.error('Wishlist load error:', error);
+    res.status(500).json({ message: 'Failed to load your wishlist. Please try again.' });
+  }
+});
+
+app.post('/api/wishlist/items', requireAuth, async (req, res) => {
+  try {
+    const userId = req.authUser._id.toString();
+    const productId = parseProductId(req.body?.productId);
+
+    if (!productId) {
+      return res.status(400).json({ message: 'Invalid product id.' });
+    }
+
+    const product = await productCollection.findOne({
+      _id: new ObjectId(productId),
+    });
+
+    if (!product) {
+      return res
+        .status(404)
+        .json({ message: 'This product is no longer available.' });
+    }
+
+    const now = new Date();
+
+    await wishlistsCollection.updateOne(
+      { userId },
+      {
+        $addToSet: { productIds: productId },
+        $set: { updatedAt: now },
+        $setOnInsert: { createdAt: now },
+      },
+      { upsert: true }
+    );
+
+    const payload = await buildWishlistPayload(userId);
+    res.status(201).json({
+      message: `${product.name} added to wishlist.`,
+      ...payload,
+    });
+  } catch (error) {
+    console.error('Wishlist add error:', error);
+    res.status(500).json({ message: 'Failed to add this item to your wishlist.' });
+  }
+});
+
+app.delete('/api/wishlist/items/:productId', requireAuth, async (req, res) => {
+  try {
+    const userId = req.authUser._id.toString();
+    const productId = parseProductId(req.params.productId);
+
+    if (!productId) {
+      return res.status(400).json({ message: 'Invalid product id.' });
+    }
+
+    await wishlistsCollection.updateOne(
+      { userId },
+      {
+        $pull: { productIds: productId },
+        $set: { updatedAt: new Date() },
+      }
+    );
+
+    const payload = await buildWishlistPayload(userId);
+    res.json({ message: 'Item removed from wishlist.', ...payload });
+  } catch (error) {
+    console.error('Wishlist removal error:', error);
+    res.status(500).json({ message: 'Failed to remove this item from your wishlist.' });
   }
 });
 
@@ -4444,6 +4768,15 @@ try {
   await ensureStoresSeeded();
 } catch (error) {
   console.error('Store catalog check failed:', error);
+}
+
+try {
+  await Promise.all([
+    cartsCollection.createIndex({ userId: 1 }, { unique: true }),
+    wishlistsCollection.createIndex({ userId: 1 }, { unique: true }),
+  ]);
+} catch (error) {
+  console.error('Shopper storage index check failed:', error);
 }
 
 app.listen(port, () => {

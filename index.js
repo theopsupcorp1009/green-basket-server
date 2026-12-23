@@ -546,73 +546,122 @@ const startOfUtcWeek = (date = new Date()) => {
   return start;
 };
 
-const buildWeeklySales = (orders, now = new Date()) => {
-  const start = startOfUtcWeek(now);
-  const buckets = WEEKDAY_LABELS.map((day, index) => {
-    const date = new Date(start.getTime() + index * 86400000);
-    return { day, date: date.toISOString().slice(0, 10), sales: 0 };
-  });
-
-  for (const order of orders) {
-    if (!order || order.status === 'Cancelled') continue;
-
-    const created = new Date(order.createdAt);
-    if (Number.isNaN(created.getTime())) continue;
-
-    const createdDay = Date.UTC(
-      created.getUTCFullYear(),
-      created.getUTCMonth(),
-      created.getUTCDate()
-    );
-    const index = Math.round((createdDay - start.getTime()) / 86400000);
-
-    if (index >= 0 && index < buckets.length) {
-      buckets[index].sales = roundMoney(
-        buckets[index].sales + (Number(order.totalAmount) || 0)
-      );
-    }
-  }
-
-  return buckets;
+// Aggregation expressions shared by the dashboard analytics pipelines
+const orderAmountExpr = {
+  $convert: { input: '$totalAmount', to: 'double', onError: 0, onNull: 0 },
+};
+const productStockExpr = {
+  $convert: { input: '$stock', to: 'double', onError: 0, onNull: 0 },
+};
+const normalizedRoleExpr = {
+  $let: {
+    vars: {
+      role: {
+        $toLower: {
+          $trim: { input: { $toString: { $ifNull: ['$role', ''] } } },
+        },
+      },
+    },
+    in: { $cond: [{ $eq: ['$$role', ''] }, 'customer', '$$role'] },
+  },
 };
 
-// Revenue + order count for the last six months (oldest first, current month
-// last). Cancelled orders are excluded, matching the Total Revenue card.
-const buildMonthlyRevenue = (orders, now = new Date(), monthCount = 6) => {
+// Pipeline stages: daily sales totals for the current UTC week (Mon-Sun),
+// excluding cancelled orders
+const weeklySalesPipeline = (now = new Date()) => {
+  const start = startOfUtcWeek(now);
+  const end = new Date(start.getTime() + 7 * 86400000);
+
+  return [
+    {
+      $match: {
+        status: { $ne: 'Cancelled' },
+        createdAt: { $gte: start, $lt: end },
+      },
+    },
+    {
+      $group: {
+        _id: {
+          $dateToString: {
+            format: '%Y-%m-%d',
+            date: '$createdAt',
+            timezone: 'UTC',
+          },
+        },
+        sales: { $sum: orderAmountExpr },
+      },
+    },
+  ];
+};
+
+// Pipeline stages: revenue + order count grouped by month for the last
+// `monthCount` UTC months (cancelled orders excluded, matching Total Revenue)
+const monthlyRevenuePipeline = (now = new Date(), monthCount = 6) => {
+  const start = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (monthCount - 1), 1)
+  );
+  const end = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)
+  );
+
+  return [
+    {
+      $match: {
+        status: { $ne: 'Cancelled' },
+        createdAt: { $gte: start, $lt: end },
+      },
+    },
+    {
+      $group: {
+        _id: {
+          $dateToString: {
+            format: '%Y-%m',
+            date: '$createdAt',
+            timezone: 'UTC',
+          },
+        },
+        revenue: { $sum: orderAmountExpr },
+        orders: { $sum: 1 },
+      },
+    },
+  ];
+};
+
+// Turns aggregated day rows ({ _id: 'YYYY-MM-DD', sales }) into the 7-day
+// Monday-to-Sunday buckets the dashboard chart expects (empty days = 0).
+const buildWeeklySales = (dailyRows = [], now = new Date()) => {
+  const start = startOfUtcWeek(now);
+  const salesByDay = new Map(
+    dailyRows.map((row) => [row._id, Number(row.sales) || 0])
+  );
+
+  return WEEKDAY_LABELS.map((day, index) => {
+    const date = new Date(start.getTime() + index * 86400000);
+    const key = date.toISOString().slice(0, 10);
+    return { day, date: key, sales: roundMoney(salesByDay.get(key) || 0) };
+  });
+};
+
+// Turns aggregated month rows ({ _id: 'YYYY-MM', revenue, orders }) into the
+// last six months (oldest first, current month last).
+const buildMonthlyRevenue = (monthlyRows = [], now = new Date(), monthCount = 6) => {
+  const rowsByMonth = new Map(monthlyRows.map((row) => [row._id, row]));
   const buckets = [];
-  const indexByKey = new Map();
 
   for (let offset = monthCount - 1; offset >= 0; offset -= 1) {
     const date = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - offset, 1)
     );
     const key = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+    const row = rowsByMonth.get(key);
 
-    indexByKey.set(key, buckets.length);
     buckets.push({
       key,
       month: MONTH_LABELS[date.getUTCMonth()],
       year: date.getUTCFullYear(),
-      revenue: 0,
-      orders: 0,
+      revenue: roundMoney(row?.revenue || 0),
+      orders: Number(row?.orders) || 0,
     });
-  }
-
-  for (const order of orders) {
-    if (!order || order.status === 'Cancelled') continue;
-
-    const created = new Date(order.createdAt);
-    if (Number.isNaN(created.getTime())) continue;
-
-    const key = `${created.getUTCFullYear()}-${String(created.getUTCMonth() + 1).padStart(2, '0')}`;
-    const index = indexByKey.get(key);
-
-    if (index === undefined) continue;
-
-    buckets[index].revenue = roundMoney(
-      buckets[index].revenue + (Number(order.totalAmount) || 0)
-    );
-    buckets[index].orders += 1;
   }
 
   return buckets;
@@ -1313,35 +1362,98 @@ app.delete('/api/products/:id', requireAuth, requireRole('manager'), async (req,
 app.get('/api/manager/overview', requireAuth, requireRole('manager'), async (req, res) => {
   try {
     const store = getAssignedStore(req.authUser);
-    const [products, orders] = await Promise.all([
-      productCollection.find({ storeId: store.storeId }).toArray(),
+    const now = new Date();
+
+    // Store product + order statistics, weekly sales and recent orders are
+    // all produced by MongoDB aggregation pipelines.
+    const [productStatsRows, orderOverviewRows] = await Promise.all([
+      productCollection
+        .aggregate([
+          { $match: { storeId: store.storeId } },
+          {
+            $group: {
+              _id: null,
+              totalProducts: { $sum: 1 },
+              available: {
+                $sum: { $cond: [{ $gt: [productStockExpr, 0] }, 1, 0] },
+              },
+              lowStock: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $gt: [productStockExpr, 0] },
+                        { $lte: [productStockExpr, LOW_STOCK_THRESHOLD] },
+                      ],
+                    },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              outOfStock: {
+                $sum: { $cond: [{ $lte: [productStockExpr, 0] }, 1, 0] },
+              },
+            },
+          },
+        ])
+        .toArray(),
       ordersCollection
-        .find(storeOrderFilter(store.storeId))
-        .sort({ createdAt: -1 })
+        .aggregate([
+          { $match: storeOrderFilter(store.storeId) },
+          {
+            $facet: {
+              stats: [
+                {
+                  $group: {
+                    _id: null,
+                    totalOrders: { $sum: 1 },
+                    pendingOrders: {
+                      $sum: { $cond: [{ $eq: ['$status', 'Pending'] }, 1, 0] },
+                    },
+                    completedOrders: {
+                      $sum: { $cond: [{ $eq: ['$status', 'Delivered'] }, 1, 0] },
+                    },
+                    totalSales: {
+                      $sum: {
+                        $cond: [
+                          { $ne: ['$status', 'Cancelled'] },
+                          orderAmountExpr,
+                          0,
+                        ],
+                      },
+                    },
+                  },
+                },
+              ],
+              weeklySales: weeklySalesPipeline(now),
+              recentOrders: [{ $sort: { createdAt: -1 } }, { $limit: 5 }],
+            },
+          },
+        ])
         .toArray(),
     ]);
 
-    const stockOf = (product) => Number(product.stock) || 0;
+    const productStats = productStatsRows[0] || {};
+    const orderOverview = orderOverviewRows[0] || {};
+    const orderStats = orderOverview.stats?.[0] || {};
+
     const stats = {
-      totalProducts: products.length,
-      available: products.filter((product) => stockOf(product) > 0).length,
-      lowStock: products.filter((product) => {
-        const stock = stockOf(product);
-        return stock > 0 && stock <= LOW_STOCK_THRESHOLD;
-      }).length,
-      outOfStock: products.filter((product) => stockOf(product) <= 0).length,
-      totalOrders: orders.length,
-      pendingOrders: orders.filter((order) => order.status === 'Pending').length,
-      completedOrders: orders.filter((order) => order.status === 'Delivered')
-        .length,
-      totalSales: sumOrderRevenue(orders),
+      totalProducts: productStats.totalProducts || 0,
+      available: productStats.available || 0,
+      lowStock: productStats.lowStock || 0,
+      outOfStock: productStats.outOfStock || 0,
+      totalOrders: orderStats.totalOrders || 0,
+      pendingOrders: orderStats.pendingOrders || 0,
+      completedOrders: orderStats.completedOrders || 0,
+      totalSales: roundMoney(orderStats.totalSales || 0),
     };
 
     res.json({
       store,
       stats,
-      weeklySales: buildWeeklySales(orders),
-      recentOrders: orders.slice(0, 5),
+      weeklySales: buildWeeklySales(orderOverview.weeklySales, now),
+      recentOrders: orderOverview.recentOrders || [],
       lowStockThreshold: LOW_STOCK_THRESHOLD,
     });
   } catch (error) {
@@ -1826,49 +1938,152 @@ app.patch('/api/customers/orders/:id/cancel', requireAuth, requireRole('customer
 
 app.get('/api/admin/overview', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const [products, orders, users, coupons, catalog] = await Promise.all([
-      productCollection.find({}).toArray(),
-      ordersCollection.find({}).sort({ createdAt: -1 }).toArray(),
-      userCollection.find({}).toArray(),
-      couponsCollection.find({}).toArray(),
+    const now = new Date();
+
+    // Every dashboard statistic comes from MongoDB aggregation pipelines:
+    // platform order stats + weekly/monthly charts, catalog counts, user role
+    // counts, active coupons and per-store order/product performance.
+    const [
+      orderOverviewRows,
+      productCountRows,
+      roleRows,
+      couponSummaryRows,
+      orderStoreRows,
+      catalog,
+    ] = await Promise.all([
+      ordersCollection
+        .aggregate([
+          {
+            $facet: {
+              stats: [
+                {
+                  $group: {
+                    _id: null,
+                    totalOrders: { $sum: 1 },
+                    pendingOrders: {
+                      $sum: { $cond: [{ $eq: ['$status', 'Pending'] }, 1, 0] },
+                    },
+                    deliveredOrders: {
+                      $sum: { $cond: [{ $eq: ['$status', 'Delivered'] }, 1, 0] },
+                    },
+                    totalRevenue: {
+                      $sum: {
+                        $cond: [
+                          { $ne: ['$status', 'Cancelled'] },
+                          orderAmountExpr,
+                          0,
+                        ],
+                      },
+                    },
+                  },
+                },
+              ],
+              weeklySales: weeklySalesPipeline(now),
+              monthlyRevenue: monthlyRevenuePipeline(now),
+              recentOrders: [{ $sort: { createdAt: -1 } }, { $limit: 5 }],
+            },
+          },
+        ])
+        .toArray(),
+      productCollection
+        .aggregate([
+          { $group: { _id: '$storeId', productCount: { $sum: 1 } } },
+        ])
+        .toArray(),
+      userCollection
+        .aggregate([
+          { $group: { _id: normalizedRoleExpr, count: { $sum: 1 } } },
+        ])
+        .toArray(),
+      couponsCollection
+        .aggregate([
+          {
+            $group: {
+              _id: null,
+              activeCoupons: { $sum: { $cond: ['$active', 1, 0] } },
+            },
+          },
+        ])
+        .toArray(),
+      ordersCollection
+        .aggregate([
+          {
+            $project: {
+              // An order belongs to every store in storeId + storeIds (deduped)
+              storeRefs: {
+                $setUnion: [
+                  {
+                    $cond: [
+                      { $ne: [{ $ifNull: ['$storeId', ''] }, ''] },
+                      ['$storeId'],
+                      [],
+                    ],
+                  },
+                  { $cond: [{ $isArray: '$storeIds' }, '$storeIds', []] },
+                ],
+              },
+              status: 1,
+              totalAmount: 1,
+            },
+          },
+          { $unwind: '$storeRefs' },
+          {
+            $group: {
+              _id: '$storeRefs',
+              orderCount: { $sum: 1 },
+              revenue: {
+                $sum: {
+                  $cond: [
+                    { $ne: ['$status', 'Cancelled'] },
+                    orderAmountExpr,
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+        ])
+        .toArray(),
       getStoreCatalog(),
     ]);
 
-    const roleCounts = users.reduce((counts, user) => {
-      const role = normalizeRole(user.role);
-      counts[role] = (counts[role] || 0) + 1;
-      return counts;
-    }, {});
+    const orderOverview = orderOverviewRows[0] || {};
+    const orderStats = orderOverview.stats?.[0] || {};
+    const productCountByStore = new Map(
+      productCountRows.map((row) => [row._id, Number(row.productCount) || 0])
+    );
+    const totalProducts = productCountRows.reduce(
+      (sum, row) => sum + (Number(row.productCount) || 0),
+      0
+    );
+    const roleCounts = new Map(roleRows.map((row) => [row._id, row.count]));
+    const orderStatsByStore = new Map(
+      orderStoreRows.map((row) => [row._id, row])
+    );
+    const activeCoupons = couponSummaryRows[0]?.activeCoupons || 0;
 
     const stats = {
-      totalRevenue: sumOrderRevenue(orders),
-      totalOrders: orders.length,
-      pendingOrders: orders.filter((order) => order.status === 'Pending').length,
-      deliveredOrders: orders.filter((order) => order.status === 'Delivered')
-        .length,
-      completedOrders: orders.filter((order) => order.status === 'Delivered')
-        .length,
-      totalProducts: products.length,
+      totalRevenue: roundMoney(orderStats.totalRevenue || 0),
+      totalOrders: orderStats.totalOrders || 0,
+      pendingOrders: orderStats.pendingOrders || 0,
+      deliveredOrders: orderStats.deliveredOrders || 0,
+      completedOrders: orderStats.deliveredOrders || 0,
+      totalProducts,
       totalStores: catalog.length,
-      totalManagers: roleCounts.manager || 0,
-      totalCustomers: roleCounts.customer || 0,
-      activeCoupons: coupons.filter((coupon) => coupon.active).length,
+      totalManagers: roleCounts.get('manager') || 0,
+      totalCustomers: roleCounts.get('customer') || 0,
+      activeCoupons,
     };
 
     const stores = catalog
       .map((store) => {
-        const storeProducts = products.filter(
-          (product) => product.storeId === store.storeId
-        );
-        const storeOrders = orders.filter((order) =>
-          orderBelongsToStore(order, store.storeId)
-        );
+        const orderRow = orderStatsByStore.get(store.storeId);
 
         return {
           ...store,
-          productCount: storeProducts.length,
-          orderCount: storeOrders.length,
-          revenue: sumOrderRevenue(storeOrders),
+          productCount: productCountByStore.get(store.storeId) || 0,
+          orderCount: Number(orderRow?.orderCount) || 0,
+          revenue: roundMoney(orderRow?.revenue || 0),
         };
       })
       .sort(
@@ -1880,10 +2095,10 @@ app.get('/api/admin/overview', requireAuth, requireRole('admin'), async (req, re
 
     res.json({
       stats,
-      weeklySales: buildWeeklySales(orders),
-      monthlyRevenue: buildMonthlyRevenue(orders),
+      weeklySales: buildWeeklySales(orderOverview.weeklySales, now),
+      monthlyRevenue: buildMonthlyRevenue(orderOverview.monthlyRevenue, now),
       stores,
-      recentOrders: orders.slice(0, 5),
+      recentOrders: orderOverview.recentOrders || [],
     });
   } catch (error) {
     console.error('Admin overview error:', error);

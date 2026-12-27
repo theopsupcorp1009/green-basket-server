@@ -57,6 +57,14 @@ const DEFAULT_CATEGORY_NAMES = [
 const CATEGORY_NAME_MAX_LENGTH = 40;
 const CATEGORY_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9 &'.-]{1,39}$/;
 const CATEGORY_REJECTION_REASON_MAX = 200;
+// Store change requests: a store manager asks an admin to add, update or delete
+// their store. Nothing changes until an admin accepts the request.
+const STORE_REQUEST_TYPES = ['add', 'update', 'delete'];
+const STORE_REQUEST_STATUSES = ['pending', 'reviewing', 'accepted', 'rejected'];
+const STORE_REQUEST_OPEN_STATUSES = ['pending', 'reviewing'];
+const STORE_REQUEST_REASON_MAX = 200;
+// Dashboard notifications shown in the bell (admin requests + manager outcomes)
+const NOTIFICATION_LIST_LIMIT = 30;
 // Statuses a store manager can pick in Manage Orders (same order as the design)
 const ACTIVE_ORDER_STATUSES = [
   'Pending',
@@ -150,6 +158,8 @@ const cartsCollection = db.collection('carts');
 const wishlistsCollection = db.collection('wishlists');
 const stockMovementsCollection = db.collection('stockMovements');
 const categoriesCollection = db.collection('categories');
+const storeRequestsCollection = db.collection('storeRequests');
+const notificationsCollection = db.collection('notifications');
 
 /* ---------- Shared helpers ---------- */
 
@@ -3139,6 +3149,7 @@ app.get('/api/admin/overview', requireAuth, requireRole('admin'), async (req, re
       roleRows,
       couponSummaryRows,
       orderStoreRows,
+      storeRequestDocs,
       catalog,
     ] = await Promise.all([
       ordersCollection
@@ -3234,6 +3245,10 @@ app.get('/api/admin/overview', requireAuth, requireRole('admin'), async (req, re
           },
         ])
         .toArray(),
+      storeRequestsCollection
+        .find({})
+        .sort({ createdAt: -1, _id: -1 })
+        .toArray(),
       getStoreCatalog(),
     ]);
 
@@ -3251,6 +3266,7 @@ app.get('/api/admin/overview', requireAuth, requireRole('admin'), async (req, re
       orderStoreRows.map((row) => [row._id, row])
     );
     const activeCoupons = couponSummaryRows[0]?.activeCoupons || 0;
+    const storeRequestSummary = buildStoreRequestSummary(storeRequestDocs);
 
     const stats = {
       totalRevenue: roundMoney(orderStats.totalRevenue || 0),
@@ -3263,6 +3279,8 @@ app.get('/api/admin/overview', requireAuth, requireRole('admin'), async (req, re
       totalManagers: roleCounts.get('manager') || 0,
       totalCustomers: roleCounts.get('customer') || 0,
       activeCoupons,
+      totalStoreRequests: storeRequestSummary.total,
+      openStoreRequests: storeRequestSummary.open,
     };
 
     const stores = catalog
@@ -3289,6 +3307,12 @@ app.get('/api/admin/overview', requireAuth, requireRole('admin'), async (req, re
       monthlyRevenue: buildMonthlyRevenue(orderOverview.monthlyRevenue, now),
       stores,
       recentOrders: orderOverview.recentOrders || [],
+      storeRequests: {
+        summary: storeRequestSummary,
+        recent: sortStoreRequestsForStaff(storeRequestDocs)
+          .slice(0, 5)
+          .map(toStoreRequestDto),
+      },
     });
   } catch (error) {
     console.error('Admin overview error:', error);
@@ -3780,6 +3804,1139 @@ app.delete('/api/admin/stores/:storeId', requireAuth, requireRole('admin'), asyn
     res
       .status(500)
       .json({ message: 'Failed to delete the store. Please try again.' });
+  }
+});
+
+/* ---------- Store change requests (manager → admin review) + notifications ---------- */
+
+const STORE_REQUEST_TYPE_LABELS = {
+  add: 'Add store',
+  update: 'Update store',
+  delete: 'Delete store',
+};
+
+// "add the new store X" / "update X" / "delete X" used in messages
+const storeRequestActionText = (request) => {
+  if (request.type === 'add') {
+    return `add the new store "${request.proposed?.storeName || request.storeName}"`;
+  }
+  if (request.type === 'update') {
+    return `update "${request.storeName}"`;
+  }
+  return `delete "${request.storeName}"`;
+};
+
+const toStoreRequestDto = (request) => ({
+  _id: request._id.toString(),
+  id: request._id.toString(),
+  type: request.type,
+  status: request.status,
+  requestedByUserId: request.requestedByUserId || null,
+  requestedByName: request.requestedByName || '',
+  requestedByEmail: request.requestedByEmail || '',
+  managerStoreId: request.managerStoreId || null,
+  managerStoreName: request.managerStoreName || '',
+  targetStoreId: request.targetStoreId || null,
+  storeName: request.storeName || '',
+  currentStore: request.currentStore || null,
+  proposed: request.proposed || null,
+  reviewedByUserId: request.reviewedByUserId || null,
+  reviewedByName: request.reviewedByName || '',
+  reviewedByEmail: request.reviewedByEmail || '',
+  reviewedAt: request.reviewedAt || null,
+  reviewStartedAt: request.reviewStartedAt || null,
+  rejectionReason: request.rejectionReason || '',
+  appliedAt: request.appliedAt || null,
+  appliedStoreId: request.appliedStoreId || null,
+  appliedStoreName: request.appliedStoreName || '',
+  createdAt: request.createdAt || null,
+  updatedAt: request.updatedAt || null,
+});
+
+const buildStoreRequestSummary = (requests = []) => {
+  const summary = {
+    total: requests.length,
+    pending: 0,
+    reviewing: 0,
+    open: 0,
+    accepted: 0,
+    rejected: 0,
+    add: 0,
+    update: 0,
+    delete: 0,
+  };
+
+  for (const request of requests) {
+    if (summary[request.status] !== undefined) summary[request.status] += 1;
+    if (request.type && summary[request.type] !== undefined) {
+      summary[request.type] += 1;
+    }
+  }
+
+  summary.open = summary.pending + summary.reviewing;
+  return summary;
+};
+
+// Open requests first (pending, then reviewing), then resolved ones; newest
+// first inside each group.
+const STORE_REQUEST_STATUS_RANK = {
+  pending: 0,
+  reviewing: 1,
+  accepted: 2,
+  rejected: 2,
+};
+
+const sortStoreRequestsForStaff = (requests = []) =>
+  [...requests].sort((a, b) => {
+    const rankDiff =
+      (STORE_REQUEST_STATUS_RANK[a.status] ?? 3) -
+      (STORE_REQUEST_STATUS_RANK[b.status] ?? 3);
+
+    if (rankDiff !== 0) return rankDiff;
+
+    const timeDiff =
+      new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+
+    return timeDiff !== 0
+      ? timeDiff
+      : String(b._id || '').localeCompare(String(a._id || ''));
+  });
+
+const findDuplicateStoreByName = async (storeName, { excludeStoreId = '' } = {}) => {
+  const target = String(storeName || '').trim().toLowerCase();
+  if (!target) return null;
+
+  const stores = await storesCollection.find({}).toArray();
+
+  return (
+    stores.find(
+      (store) =>
+        store.storeId !== excludeStoreId &&
+        String(store.storeName || '').trim().toLowerCase() === target
+    ) || null
+  );
+};
+
+const getStoreUsageCounts = async (storeId) => {
+  const [productCount, orderCount] = await Promise.all([
+    productCollection.countDocuments({ storeId }),
+    ordersCollection.countDocuments(storeOrderFilter(storeId)),
+  ]);
+
+  return { productCount, orderCount };
+};
+
+// Live details of the signed-in manager's store, including whether a delete
+// request is currently allowed.
+const getManagerStoreInfo = async (user) => {
+  const assigned = getAssignedStore(user);
+  const store = await findStoreById(assigned.storeId);
+  const storeId = store?.storeId || assigned.storeId;
+  const storeName = store?.storeName || assigned.storeName;
+  const description = store?.description || '';
+  const active = store ? store.active !== false : true;
+  const isDefaultStore = storeId === DEFAULT_STORE.storeId;
+  const { productCount, orderCount } = await getStoreUsageCounts(storeId);
+
+  let deleteBlockReason = '';
+
+  if (!store) {
+    deleteBlockReason =
+      'This store could not be found in the store catalog. Please contact an admin.';
+  } else if (isDefaultStore) {
+    deleteBlockReason = 'The default store cannot be deleted.';
+  } else if (productCount > 0) {
+    deleteBlockReason = `This store still has ${productCount} ${
+      productCount === 1 ? 'product' : 'products'
+    }. Move or delete them before requesting deletion.`;
+  } else if (orderCount > 0) {
+    deleteBlockReason =
+      'This store has order history and cannot be deleted. Ask an admin to deactivate it instead.';
+  }
+
+  return {
+    storeId,
+    storeName,
+    description,
+    active,
+    exists: Boolean(store),
+    isDefaultStore,
+    productCount,
+    orderCount,
+    canRequestDelete: !deleteBlockReason,
+    deleteBlockReason,
+  };
+};
+
+const buildNotificationHref = (notification) => {
+  if (notification.audience === 'admin') return '/dashboard/admin/requests';
+  if (notification.audience === 'manager') return '/dashboard/manager/my-store';
+  return '/dashboard';
+};
+
+const toNotificationDto = (notification, userId) => ({
+  _id: notification._id.toString(),
+  id: notification._id.toString(),
+  audience: notification.audience,
+  type: notification.type || 'store_request',
+  event: notification.event || 'submitted',
+  title: notification.title || '',
+  message: notification.message || '',
+  requestId: notification.requestId || null,
+  requestType: notification.requestType || '',
+  requestStatus: notification.requestStatus || '',
+  storeId: notification.storeId || null,
+  storeName: notification.storeName || '',
+  actorName: notification.actorName || '',
+  actorEmail: notification.actorEmail || '',
+  read:
+    Array.isArray(notification.readByUserIds) &&
+    notification.readByUserIds.includes(userId),
+  createdAt: notification.createdAt || null,
+  href: buildNotificationHref(notification),
+});
+
+const createNotification = async ({
+  audience,
+  recipientUserId = null,
+  event,
+  title,
+  message,
+  request,
+  actor = null,
+}) => {
+  const now = new Date();
+
+  await notificationsCollection.insertOne({
+    audience,
+    recipientUserId: recipientUserId ? String(recipientUserId) : null,
+    type: 'store_request',
+    event,
+    title,
+    message,
+    requestId: request._id.toString(),
+    requestType: request.type,
+    requestStatus: request.status,
+    storeId: request.appliedStoreId || request.targetStoreId || null,
+    storeName: request.appliedStoreName || request.storeName || '',
+    actorUserId: actor?.userId || null,
+    actorName: actor?.name || '',
+    actorEmail: actor?.email || '',
+    readByUserIds: [],
+    createdAt: now,
+    updatedAt: now,
+  });
+};
+
+// Admins share one notification feed; each admin keeps their own read state.
+const getNotificationFilterForUser = (user) => {
+  const role = normalizeRole(user?.role);
+  const userId = user?._id?.toString() || '';
+
+  if (role === 'admin') return { audience: 'admin' };
+  if (role === 'manager') return { audience: 'manager', recipientUserId: userId };
+  return null;
+};
+
+const isNotificationVisible = (notification, user) => {
+  const role = normalizeRole(user?.role);
+  const userId = user?._id?.toString() || '';
+
+  if (notification.audience === 'admin') return role === 'admin';
+  if (notification.audience === 'manager') {
+    return (
+      role === 'manager' &&
+      String(notification.recipientUserId || '') === userId
+    );
+  }
+  return false;
+};
+
+const countUnreadNotifications = (user) => {
+  const filter = getNotificationFilterForUser(user);
+  if (!filter) return Promise.resolve(0);
+
+  return notificationsCollection.countDocuments({
+    ...filter,
+    readByUserIds: { $ne: user._id.toString() },
+  });
+};
+
+const notifyAdminsOfStoreRequest = async (request, actor) => {
+  const requesterName =
+    request.requestedByName || request.requestedByEmail || 'A store manager';
+  let message;
+
+  if (request.type === 'add') {
+    message = `${requesterName} requested to add a new store "${
+      request.proposed?.storeName || request.storeName
+    }".`;
+  } else if (request.type === 'update') {
+    const currentName = request.currentStore?.storeName || request.storeName;
+    const nextName = request.proposed?.storeName || currentName;
+    message =
+      nextName !== currentName
+        ? `${requesterName} requested to update "${currentName}" (rename to "${nextName}").`
+        : `${requesterName} requested to update the details of "${currentName}".`;
+  } else {
+    message = `${requesterName} requested to delete the store "${request.storeName}".`;
+  }
+
+  await createNotification({
+    audience: 'admin',
+    event: 'submitted',
+    title: `New store request: ${STORE_REQUEST_TYPE_LABELS[request.type] || 'Store request'}`,
+    message,
+    request,
+    actor,
+  });
+};
+
+const notifyManagerOfStoreRequest = async (request, event, reason = '') => {
+  const recipientUserId = request.requestedByUserId;
+  if (!recipientUserId) return;
+
+  const storeLabel =
+    request.appliedStoreName || request.storeName || 'your store';
+  let title = '';
+  let message = '';
+
+  if (event === 'reviewing') {
+    title = 'Store request is being reviewed';
+    message = `An admin started reviewing your request to ${storeRequestActionText(
+      request
+    )}.`;
+  } else if (event === 'accepted') {
+    title = 'Store request accepted';
+
+    if (request.type === 'add') {
+      message = `Your request to add "${storeLabel}" was accepted. The store is live and you are now assigned as its manager.`;
+    } else if (request.type === 'update') {
+      message = `Your request to update "${storeLabel}" was accepted. The new store details are now live.`;
+    } else {
+      message = `Your request to delete "${storeLabel}" was accepted. The store has been removed.`;
+    }
+  } else if (event === 'rejected') {
+    title = 'Store request rejected';
+    message = `Your request to ${storeRequestActionText(request)} was rejected.${
+      reason
+        ? ` Reason: ${reason}`
+        : ' You can send a new request with updated details.'
+    }`;
+  } else {
+    return;
+  }
+
+  await createNotification({
+    audience: 'manager',
+    recipientUserId,
+    event,
+    title,
+    message,
+    request,
+  });
+};
+
+// Called after an admin accepts a request. Validates the manager and store one
+// more time, then applies the change and returns { applied } or { status, error }.
+const applyAcceptedStoreRequest = async (request, reviewer) => {
+  const requester = await findUserById(request.requestedByUserId);
+
+  if (
+    !requester ||
+    normalizeRole(requester.role) !== 'manager' ||
+    !isUserActive(requester)
+  ) {
+    return {
+      status: 409,
+      error:
+        'The requesting store manager account is no longer active. Reject this request instead.',
+    };
+  }
+
+  // The request was written for the store the manager had at that time
+  if (getAssignedStore(requester).storeId !== request.managerStoreId) {
+    return {
+      status: 409,
+      error:
+        "The manager's store assignment changed after this request was submitted. Reject this request instead.",
+    };
+  }
+
+  const now = new Date();
+
+  if (request.type === 'add') {
+    const parsed = parseStorePayload(request.proposed || {});
+    if (parsed.error) return { status: 400, error: parsed.error };
+
+    const duplicate = await findDuplicateStoreByName(parsed.values.storeName);
+    if (duplicate) {
+      return {
+        status: 409,
+        error: `A store named "${parsed.values.storeName}" already exists. Reject this request instead.`,
+      };
+    }
+
+    const store = {
+      storeId: await makeStoreId(parsed.values.storeName),
+      storeName: parsed.values.storeName,
+      description: parsed.values.description,
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await storesCollection.insertOne(store);
+
+    // The manager who requested the new store becomes its manager
+    await userCollection.updateOne(
+      { _id: requester._id },
+      { $set: { storeId: store.storeId, storeName: store.storeName, updatedAt: now } }
+    );
+
+    return {
+      applied: {
+        appliedAt: now,
+        appliedStoreId: store.storeId,
+        appliedStoreName: store.storeName,
+        autoRejected: [],
+      },
+    };
+  }
+
+  const store = await findStoreById(request.targetStoreId);
+  if (!store) {
+    return {
+      status: 409,
+      error: 'This store no longer exists. Reject this request instead.',
+    };
+  }
+
+  if (request.type === 'update') {
+    const parsed = parseStorePayload(request.proposed || {}, { partial: true });
+    if (parsed.error) return { status: 400, error: parsed.error };
+
+    const updates = parsed.values;
+    const nextStoreName = updates.storeName ?? store.storeName;
+    const nextDescription = updates.description ?? (store.description || '');
+    const nameChanged = nextStoreName !== store.storeName;
+    const descriptionChanged = nextDescription !== (store.description || '');
+
+    if (!nameChanged && !descriptionChanged) {
+      return {
+        status: 409,
+        error: 'The store already matches this request. Reject this request instead.',
+      };
+    }
+
+    if (nameChanged) {
+      const duplicate = await findDuplicateStoreByName(nextStoreName, {
+        excludeStoreId: store.storeId,
+      });
+
+      if (duplicate) {
+        return {
+          status: 409,
+          error: `A store named "${nextStoreName}" already exists. Reject this request instead.`,
+        };
+      }
+    }
+
+    const fieldsToSet = { updatedAt: now };
+    if (nameChanged) fieldsToSet.storeName = nextStoreName;
+    if (descriptionChanged) fieldsToSet.description = nextDescription;
+
+    const updatedStore = unwrapFindOneAndUpdate(
+      await storesCollection.findOneAndUpdate(
+        { storeId: store.storeId },
+        { $set: fieldsToSet },
+        { returnDocument: 'after' }
+      )
+    );
+
+    if (!updatedStore) {
+      return {
+        status: 409,
+        error: 'This store no longer exists. Reject this request instead.',
+      };
+    }
+
+    // A renamed store updates its products and assigned managers right away
+    if (nameChanged) {
+      await Promise.all([
+        productCollection.updateMany(
+          { storeId: store.storeId },
+          { $set: { storeName: nextStoreName, updatedAt: now } }
+        ),
+        userCollection.updateMany(
+          { storeId: store.storeId },
+          { $set: { storeName: nextStoreName, updatedAt: now } }
+        ),
+      ]);
+    }
+
+    return {
+      applied: {
+        appliedAt: now,
+        appliedStoreId: store.storeId,
+        appliedStoreName: updatedStore.storeName,
+        autoRejected: [],
+      },
+    };
+  }
+
+  // type === 'delete'
+  if (store.storeId === DEFAULT_STORE.storeId) {
+    return {
+      status: 409,
+      error: 'The default store cannot be deleted. Reject this request instead.',
+    };
+  }
+
+  const { productCount, orderCount } = await getStoreUsageCounts(store.storeId);
+
+  if (productCount > 0) {
+    return {
+      status: 409,
+      error: `This store now has ${productCount} ${
+        productCount === 1 ? 'product' : 'products'
+      }. Move or delete them before approving the deletion, or reject the request.`,
+    };
+  }
+
+  if (orderCount > 0) {
+    return {
+      status: 409,
+      error:
+        'This store has order history and cannot be deleted. Reject the request instead.',
+    };
+  }
+
+  await storesCollection.deleteOne({ _id: store._id });
+
+  // Managers assigned to the deleted store fall back to the default store
+  await userCollection.updateMany(
+    { storeId: store.storeId },
+    { $unset: { storeId: '', storeName: '' }, $set: { updatedAt: now } }
+  );
+
+  // Any other open request for the same store can no longer be applied
+  const otherOpenRequests = await storeRequestsCollection
+    .find({
+      _id: { $ne: request._id },
+      targetStoreId: store.storeId,
+      status: { $in: STORE_REQUEST_OPEN_STATUSES },
+    })
+    .toArray();
+  const reviewerFields = {
+    reviewedByUserId: reviewer._id.toString(),
+    reviewedByName: reviewer.name || '',
+    reviewedByEmail: reviewer.email || '',
+    reviewedAt: now,
+  };
+  const autoRejected = [];
+
+  for (const other of otherOpenRequests) {
+    const rejectedDoc = unwrapFindOneAndUpdate(
+      await storeRequestsCollection.findOneAndUpdate(
+        { _id: other._id, status: { $in: STORE_REQUEST_OPEN_STATUSES } },
+        {
+          $set: {
+            status: 'rejected',
+            ...reviewerFields,
+            rejectionReason: 'The store was deleted.',
+            updatedAt: now,
+          },
+        },
+        { returnDocument: 'after' }
+      )
+    );
+
+    if (!rejectedDoc) continue;
+
+    autoRejected.push(rejectedDoc);
+    await notifyManagerOfStoreRequest(
+      rejectedDoc,
+      'rejected',
+      rejectedDoc.rejectionReason
+    ).catch((error) => console.error('Store request notification error:', error));
+  }
+
+  return {
+    applied: {
+      appliedAt: now,
+      appliedStoreId: store.storeId,
+      appliedStoreName: store.storeName,
+      autoRejected,
+    },
+  };
+};
+
+/* ---------- Store manager: store change requests ---------- */
+
+app.get('/api/manager/store-requests', requireAuth, requireRole('manager'), async (req, res) => {
+  try {
+    const userId = req.authUser._id.toString();
+    const [requests, store] = await Promise.all([
+      storeRequestsCollection.find({ requestedByUserId: userId }).toArray(),
+      getManagerStoreInfo(req.authUser),
+    ]);
+    const sorted = sortStoreRequestsForStaff(requests);
+    const openRequest =
+      sorted.find((item) =>
+        STORE_REQUEST_OPEN_STATUSES.includes(item.status)
+      ) || null;
+
+    res.json({
+      store,
+      requests: sorted.map(toStoreRequestDto),
+      summary: buildStoreRequestSummary(requests),
+      openRequest: openRequest ? toStoreRequestDto(openRequest) : null,
+    });
+  } catch (error) {
+    console.error('Manager store requests error:', error);
+    res.status(500).json({ message: 'Failed to load store requests' });
+  }
+});
+
+// A store manager asks an admin to add a new store, update their store details
+// or delete their store. Nothing changes until an admin accepts the request.
+app.post('/api/manager/store-requests', requireAuth, requireRole('manager'), async (req, res) => {
+  try {
+    const body = req.body || {};
+    const type = String(body.type || '').trim().toLowerCase();
+
+    if (!STORE_REQUEST_TYPES.includes(type)) {
+      return res.status(400).json({
+        message: 'Choose a valid request type: add, update or delete.',
+      });
+    }
+
+    const userId = req.authUser._id.toString();
+    const openRequest = await storeRequestsCollection.findOne({
+      requestedByUserId: userId,
+      status: { $in: STORE_REQUEST_OPEN_STATUSES },
+    });
+
+    if (openRequest) {
+      return res.status(409).json({
+        message:
+          'You already have a store request waiting for admin review. Wait for it to be resolved before sending another.',
+      });
+    }
+
+    const managerStore = getAssignedStore(req.authUser);
+    const currentStoreDoc = await findStoreById(managerStore.storeId);
+    const now = new Date();
+    const request = {
+      type,
+      status: 'pending',
+      requestedByUserId: userId,
+      requestedByName: req.authUser.name || '',
+      requestedByEmail: req.authUser.email || '',
+      managerStoreId: managerStore.storeId,
+      managerStoreName: currentStoreDoc?.storeName || managerStore.storeName,
+      targetStoreId: type === 'add' ? null : managerStore.storeId,
+      storeName: '',
+      currentStore: null,
+      proposed: null,
+      reviewedByUserId: null,
+      reviewedByName: '',
+      reviewedByEmail: '',
+      reviewedAt: null,
+      reviewStartedAt: null,
+      rejectionReason: '',
+      appliedAt: null,
+      appliedStoreId: null,
+      appliedStoreName: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    if (type === 'add') {
+      const parsed = parseStorePayload({
+        storeName: body.storeName,
+        description: body.description,
+      });
+
+      if (parsed.error) {
+        return res.status(400).json({ message: parsed.error });
+      }
+
+      const duplicate = await findDuplicateStoreByName(parsed.values.storeName);
+      if (duplicate) {
+        return res.status(409).json({
+          message: `A store named "${parsed.values.storeName}" already exists.`,
+        });
+      }
+
+      request.storeName = parsed.values.storeName;
+      request.proposed = {
+        storeName: parsed.values.storeName,
+        description: parsed.values.description,
+      };
+    } else {
+      if (!currentStoreDoc) {
+        return res.status(404).json({
+          message:
+            'Your store could not be found in the store catalog. Please contact an admin.',
+        });
+      }
+
+      request.currentStore = {
+        storeId: currentStoreDoc.storeId,
+        storeName: currentStoreDoc.storeName,
+        description: currentStoreDoc.description || '',
+        active: currentStoreDoc.active !== false,
+      };
+      request.storeName = currentStoreDoc.storeName;
+
+      if (type === 'update') {
+        const payload = {};
+        if (body.storeName !== undefined) payload.storeName = body.storeName;
+        if (body.description !== undefined) {
+          payload.description = body.description;
+        }
+
+        const parsed = parseStorePayload(payload, { partial: true });
+        if (parsed.error) {
+          return res.status(400).json({ message: parsed.error });
+        }
+
+        const nextStoreName =
+          parsed.values.storeName ?? currentStoreDoc.storeName;
+        const nextDescription =
+          parsed.values.description ?? (currentStoreDoc.description || '');
+        const nameChanged = nextStoreName !== currentStoreDoc.storeName;
+        const descriptionChanged =
+          nextDescription !== (currentStoreDoc.description || '');
+
+        if (!nameChanged && !descriptionChanged) {
+          return res.status(400).json({
+            message: 'Your request does not change the store name or description.',
+          });
+        }
+
+        if (nameChanged) {
+          const duplicate = await findDuplicateStoreByName(nextStoreName, {
+            excludeStoreId: currentStoreDoc.storeId,
+          });
+
+          if (duplicate) {
+            return res.status(409).json({
+              message: `A store named "${nextStoreName}" already exists.`,
+            });
+          }
+        }
+
+        request.proposed = {
+          storeName: nextStoreName,
+          description: nextDescription,
+        };
+      }
+
+      if (type === 'delete') {
+        if (currentStoreDoc.storeId === DEFAULT_STORE.storeId) {
+          return res
+            .status(400)
+            .json({ message: 'The default store cannot be deleted.' });
+        }
+
+        const { productCount, orderCount } = await getStoreUsageCounts(
+          currentStoreDoc.storeId
+        );
+
+        if (productCount > 0) {
+          return res.status(409).json({
+            message: `Your store still has ${productCount} ${
+              productCount === 1 ? 'product' : 'products'
+            }. Move or delete them before requesting deletion.`,
+          });
+        }
+
+        if (orderCount > 0) {
+          return res.status(409).json({
+            message:
+              'Your store has order history and cannot be deleted. Ask an admin to deactivate it instead.',
+          });
+        }
+      }
+    }
+
+    const result = await storeRequestsCollection.insertOne(request);
+    request._id = result.insertedId;
+
+    await notifyAdminsOfStoreRequest(request, {
+      userId,
+      name: req.authUser.name || '',
+      email: req.authUser.email || '',
+    }).catch((error) => console.error('Store request notification error:', error));
+
+    res.status(201).json({
+      message: `Your request to ${storeRequestActionText(request)} was sent to the admin for approval.`,
+      request: toStoreRequestDto(request),
+    });
+  } catch (error) {
+    console.error('Create store request error:', error);
+    res
+      .status(500)
+      .json({ message: 'Failed to submit the store request. Please try again.' });
+  }
+});
+
+/* ---------- Admin: store change requests (review) ---------- */
+
+app.get('/api/admin/store-requests', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const statusFilter = String(req.query.status || '').trim().toLowerCase();
+    const typeFilter = String(req.query.type || '').trim().toLowerCase();
+    const allRequests = await storeRequestsCollection.find({}).toArray();
+    const summary = buildStoreRequestSummary(allRequests);
+    let filtered = allRequests;
+
+    if (statusFilter === 'open') {
+      filtered = filtered.filter((item) =>
+        STORE_REQUEST_OPEN_STATUSES.includes(item.status)
+      );
+    } else if (STORE_REQUEST_STATUSES.includes(statusFilter)) {
+      filtered = filtered.filter((item) => item.status === statusFilter);
+    }
+
+    if (STORE_REQUEST_TYPES.includes(typeFilter)) {
+      filtered = filtered.filter((item) => item.type === typeFilter);
+    }
+
+    res.json({
+      requests: sortStoreRequestsForStaff(filtered).map(toStoreRequestDto),
+      summary,
+    });
+  } catch (error) {
+    console.error('Admin store requests error:', error);
+    res.status(500).json({ message: 'Failed to load store requests' });
+  }
+});
+
+// Moves a store request through reviewing → accepted / rejected.
+// - reviewing: pending → reviewing (no store change yet)
+// - rejected:  closes the request and stores the optional reason
+// - accepted:  applies the add / update / delete to the store catalog
+app.patch('/api/admin/store-requests/:id/review', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const requestId = String(req.params.id || '').trim();
+    if (!OBJECT_ID_PATTERN.test(requestId)) {
+      return res.status(400).json({ message: 'Invalid store request id' });
+    }
+
+    const decision = String(req.body?.decision || '').trim().toLowerCase();
+    if (!['reviewing', 'accepted', 'rejected'].includes(decision)) {
+      return res.status(400).json({
+        message:
+          'Choose whether to start reviewing, accept or reject this store request.',
+      });
+    }
+
+    const reason = String(req.body?.reason ?? '').trim();
+    if (reason.length > STORE_REQUEST_REASON_MAX) {
+      return res.status(400).json({
+        message: `Reason cannot be longer than ${STORE_REQUEST_REASON_MAX} characters.`,
+      });
+    }
+
+    const existing = await storeRequestsCollection.findOne({
+      _id: new ObjectId(requestId),
+    });
+
+    if (!existing) {
+      return res.status(404).json({ message: 'Store request not found.' });
+    }
+
+    if (!STORE_REQUEST_OPEN_STATUSES.includes(existing.status)) {
+      return res.status(409).json({
+        message: `This store request has already been ${existing.status}.`,
+      });
+    }
+
+    const now = new Date();
+    const reviewerFields = {
+      reviewedByUserId: req.authUser._id.toString(),
+      reviewedByName: req.authUser.name || '',
+      reviewedByEmail: req.authUser.email || '',
+    };
+
+    if (decision === 'reviewing') {
+      if (existing.status === 'reviewing') {
+        return res
+          .status(409)
+          .json({ message: 'This store request is already being reviewed.' });
+      }
+
+      const updated = unwrapFindOneAndUpdate(
+        await storeRequestsCollection.findOneAndUpdate(
+          { _id: existing._id, status: 'pending' },
+          {
+            $set: {
+              status: 'reviewing',
+              ...reviewerFields,
+              reviewStartedAt: now,
+              updatedAt: now,
+            },
+          },
+          { returnDocument: 'after' }
+        )
+      );
+
+      if (!updated) {
+        return res.status(409).json({
+          message:
+            'This store request was just updated somewhere else. Please refresh and try again.',
+        });
+      }
+
+      await notifyManagerOfStoreRequest(updated, 'reviewing').catch((error) =>
+        console.error('Store request notification error:', error)
+      );
+
+      return res.json({
+        message: `You started reviewing the request to ${storeRequestActionText(
+          updated
+        )}.`,
+        request: toStoreRequestDto(updated),
+      });
+    }
+
+    if (decision === 'rejected') {
+      const updated = unwrapFindOneAndUpdate(
+        await storeRequestsCollection.findOneAndUpdate(
+          { _id: existing._id, status: { $in: STORE_REQUEST_OPEN_STATUSES } },
+          {
+            $set: {
+              status: 'rejected',
+              ...reviewerFields,
+              reviewedAt: now,
+              rejectionReason: reason,
+              updatedAt: now,
+            },
+          },
+          { returnDocument: 'after' }
+        )
+      );
+
+      if (!updated) {
+        return res.status(409).json({
+          message:
+            'This store request was just reviewed somewhere else. Please refresh and try again.',
+        });
+      }
+
+      await notifyManagerOfStoreRequest(updated, 'rejected', reason).catch(
+        (error) => console.error('Store request notification error:', error)
+      );
+
+      return res.json({
+        message: `The request to ${storeRequestActionText(updated)} was rejected.`,
+        request: toStoreRequestDto(updated),
+      });
+    }
+
+    // Accept: claim the request first so two admins can never apply the same
+    // request twice, then validate and apply the store change. If applying
+    // fails, the request is reopened so the admin can reject it or retry.
+    const previousStatus = existing.status;
+    // Remember who started the review (if anyone) so a failed accept restores it
+    const previousReviewerFields = {
+      reviewedByUserId: existing.reviewedByUserId || null,
+      reviewedByName: existing.reviewedByName || '',
+      reviewedByEmail: existing.reviewedByEmail || '',
+    };
+    const claimed = unwrapFindOneAndUpdate(
+      await storeRequestsCollection.findOneAndUpdate(
+        { _id: existing._id, status: { $in: STORE_REQUEST_OPEN_STATUSES } },
+        {
+          $set: {
+            status: 'accepted',
+            ...reviewerFields,
+            reviewedAt: now,
+            rejectionReason: '',
+            updatedAt: now,
+          },
+        },
+        { returnDocument: 'after' }
+      )
+    );
+
+    if (!claimed) {
+      return res.status(409).json({
+        message:
+          'This store request was just reviewed somewhere else. Please refresh and try again.',
+      });
+    }
+
+    let outcome;
+
+    try {
+      outcome = await applyAcceptedStoreRequest(claimed, req.authUser);
+    } catch (error) {
+      console.error('Apply store request error:', error);
+      outcome = {
+        status: 500,
+        error:
+          'Failed to apply the store change. The request is still open; please try again.',
+      };
+    }
+
+    if (outcome.error) {
+      await storeRequestsCollection.updateOne(
+        { _id: claimed._id },
+        {
+          $set: {
+            status: previousStatus,
+            ...previousReviewerFields,
+            reviewedAt: null,
+            rejectionReason: '',
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      return res.status(outcome.status || 400).json({ message: outcome.error });
+    }
+
+    const { autoRejected = [], ...applied } = outcome.applied;
+    const finalised = unwrapFindOneAndUpdate(
+      await storeRequestsCollection.findOneAndUpdate(
+        { _id: claimed._id },
+        { $set: { ...applied, updatedAt: new Date() } },
+        { returnDocument: 'after' }
+      )
+    );
+
+    await notifyManagerOfStoreRequest(finalised, 'accepted').catch((error) =>
+      console.error('Store request notification error:', error)
+    );
+
+    let message;
+
+    if (finalised.type === 'add') {
+      message = `Store "${finalised.appliedStoreName}" was created and ${
+        finalised.requestedByName || 'the manager'
+      } is now assigned to it.`;
+    } else if (finalised.type === 'update') {
+      message = `Store "${finalised.appliedStoreName}" was updated successfully.`;
+    } else {
+      message = `Store "${finalised.appliedStoreName}" was deleted successfully.`;
+    }
+
+    res.json({
+      message,
+      request: toStoreRequestDto(finalised),
+      autoRejected: autoRejected.map(toStoreRequestDto),
+    });
+  } catch (error) {
+    console.error('Review store request error:', error);
+    res
+      .status(500)
+      .json({ message: 'Failed to review the store request. Please try again.' });
+  }
+});
+
+/* ---------- Notifications (admin store requests + manager outcomes) ---------- */
+
+app.get('/api/notifications', requireAuth, async (req, res) => {
+  try {
+    const filter = getNotificationFilterForUser(req.authUser);
+
+    if (!filter) {
+      return res.json({ notifications: [], unreadCount: 0 });
+    }
+
+    const userId = req.authUser._id.toString();
+    const [notifications, unreadCount] = await Promise.all([
+      notificationsCollection
+        .find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(NOTIFICATION_LIST_LIMIT)
+        .toArray(),
+      countUnreadNotifications(req.authUser),
+    ]);
+
+    res.json({
+      notifications: notifications.map((item) =>
+        toNotificationDto(item, userId)
+      ),
+      unreadCount,
+    });
+  } catch (error) {
+    console.error('Notifications error:', error);
+    res.status(500).json({ message: 'Failed to load notifications' });
+  }
+});
+
+app.patch('/api/notifications/read-all', requireAuth, async (req, res) => {
+  try {
+    const filter = getNotificationFilterForUser(req.authUser);
+
+    if (!filter) {
+      return res.json({
+        message: 'All notifications marked as read.',
+        unreadCount: 0,
+      });
+    }
+
+    const userId = req.authUser._id.toString();
+    const now = new Date();
+
+    await notificationsCollection.updateMany(
+      { ...filter, readByUserIds: { $ne: userId } },
+      { $addToSet: { readByUserIds: userId }, $set: { updatedAt: now } }
+    );
+
+    res.json({
+      message: 'All notifications marked as read.',
+      unreadCount: 0,
+    });
+  } catch (error) {
+    console.error('Mark all notifications read error:', error);
+    res
+      .status(500)
+      .json({ message: 'Failed to update notifications. Please try again.' });
+  }
+});
+
+app.patch('/api/notifications/:id/read', requireAuth, async (req, res) => {
+  try {
+    const notificationId = String(req.params.id || '').trim();
+    if (!OBJECT_ID_PATTERN.test(notificationId)) {
+      return res.status(400).json({ message: 'Invalid notification id' });
+    }
+
+    const notification = await notificationsCollection.findOne({
+      _id: new ObjectId(notificationId),
+    });
+
+    if (!notification || !isNotificationVisible(notification, req.authUser)) {
+      return res.status(404).json({ message: 'Notification not found.' });
+    }
+
+    const userId = req.authUser._id.toString();
+    const now = new Date();
+    const updated = unwrapFindOneAndUpdate(
+      await notificationsCollection.findOneAndUpdate(
+        { _id: notification._id },
+        { $addToSet: { readByUserIds: userId }, $set: { updatedAt: now } },
+        { returnDocument: 'after' }
+      )
+    );
+    const unreadCount = await countUnreadNotifications(req.authUser);
+
+    res.json({
+      message: 'Notification marked as read.',
+      notification: toNotificationDto(updated || notification, userId),
+      unreadCount,
+    });
+  } catch (error) {
+    console.error('Mark notification read error:', error);
+    res
+      .status(500)
+      .json({ message: 'Failed to update the notification. Please try again.' });
   }
 });
 
@@ -5885,6 +7042,11 @@ try {
     stockMovementsCollection.createIndex({ productId: 1, createdAt: -1 }),
     stockMovementsCollection.createIndex({ orderId: 1 }),
     stockMovementsCollection.createIndex({ createdAt: -1 }),
+    storeRequestsCollection.createIndex({ status: 1, createdAt: -1 }),
+    storeRequestsCollection.createIndex({ requestedByUserId: 1, createdAt: -1 }),
+    storeRequestsCollection.createIndex({ targetStoreId: 1, status: 1 }),
+    notificationsCollection.createIndex({ audience: 1, createdAt: -1 }),
+    notificationsCollection.createIndex({ recipientUserId: 1, createdAt: -1 }),
   ]);
 } catch (error) {
   console.error('Shopper storage index check failed:', error);

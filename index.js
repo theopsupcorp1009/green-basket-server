@@ -229,15 +229,84 @@ const normalizeRole = (role) => {
   return value || 'customer';
 };
 
-// Managers are tied to a store through user.storeId / user.storeName.
-// Managers created before store assignment existed fall back to the main store.
+// Managers are tied to a store through user.storeId / user.storeName (their
+// primary store). A manager can also manage extra stores approved by an admin,
+// listed in user.storeIds. Managers created before store assignment existed
+// fall back to the main store.
+const normalizeStoreId = (value) => String(value || '').trim();
+
 const getAssignedStore = (user) => {
-  const storeId = String(user?.storeId || '').trim() || DEFAULT_STORE.storeId;
+  const storeId = normalizeStoreId(user?.storeId) || DEFAULT_STORE.storeId;
   const storeName =
     String(user?.storeName || '').trim() ||
     (storeId === DEFAULT_STORE.storeId ? DEFAULT_STORE.storeName : storeId);
 
   return { storeId, storeName };
+};
+
+// Every store a manager can manage: primary store first, then extra stores in
+// the order an admin approved them, with no duplicates.
+const getAssignedStoreIds = (user) => {
+  const ids = [getAssignedStore(user).storeId];
+
+  if (Array.isArray(user?.storeIds)) {
+    for (const value of user.storeIds) {
+      const storeId = normalizeStoreId(value);
+      if (storeId && !ids.includes(storeId)) ids.push(storeId);
+    }
+  }
+
+  return ids;
+};
+
+const managerManagesStore = (user, storeId) =>
+  getAssignedStoreIds(user).includes(normalizeStoreId(storeId));
+
+// Resolves every store a manager can switch between from the store catalog.
+const getManagerStores = async (user) => {
+  const primary = getAssignedStore(user);
+  const ids = getAssignedStoreIds(user);
+  const docs = await storesCollection
+    .find({ storeId: { $in: ids } })
+    .toArray();
+  const byId = new Map(docs.map((store) => [store.storeId, store]));
+
+  return ids.map((storeId) => {
+    const doc = byId.get(storeId);
+    const isPrimary = storeId === primary.storeId;
+
+    return {
+      storeId,
+      storeName:
+        doc?.storeName ||
+        (isPrimary ? primary.storeName : storeId),
+      description: doc?.description || '',
+      active: doc ? doc.active !== false : true,
+      exists: Boolean(doc),
+      isPrimary,
+    };
+  });
+};
+
+// Picks the store a manager asked for (the storeId query/body param) or their
+// primary store. Store ids that are not assigned to the manager are rejected.
+const resolveManagerStore = async (user, requestedStoreId = '') => {
+  const stores = await getManagerStores(user);
+  const wanted = normalizeStoreId(requestedStoreId);
+  const store = wanted
+    ? stores.find((item) => item.storeId === wanted)
+    : stores[0];
+
+  if (!store) {
+    return {
+      error: {
+        status: 403,
+        message: 'You can only manage stores that are assigned to you.',
+      },
+    };
+  }
+
+  return { store, stores };
 };
 
 // Accounts are active unless an admin deactivates them (older accounts have no
@@ -1517,13 +1586,25 @@ const toAdminCoupon = (coupon) => {
   };
 };
 
-const buildManagerSummary = (user, store, products, orders) => {
+const buildManagerSummary = (
+  user,
+  store,
+  products,
+  orders,
+  assignedStores = null
+) => {
   const storeProducts = products.filter(
     (product) => product.storeId === store.storeId
   );
   const storeOrders = orders.filter((order) =>
     orderBelongsToStore(order, store.storeId)
   );
+  const stores = (assignedStores || [store]).map((item) => ({
+    storeId: item.storeId,
+    storeName: item.storeName,
+    active: item.active !== false,
+    isPrimary: item.storeId === store.storeId,
+  }));
 
   return {
     id: user._id.toString(),
@@ -1533,6 +1614,8 @@ const buildManagerSummary = (user, store, products, orders) => {
     image: user.image || '',
     storeId: store.storeId,
     storeName: store.storeName,
+    storeIds: stores.map((item) => item.storeId),
+    stores,
     explicitlyAssigned: Boolean(String(user.storeId || '').trim()),
     active: isUserActive(user),
     productCount: storeProducts.length,
@@ -1893,12 +1976,12 @@ app.put(
         return res.status(404).json({ message: 'Product not found' });
       }
 
-      // Managers can only replace images for products in their own store
+      // Managers can only replace images for products in stores they manage
       if (
         normalizeRole(req.authUser.role) === 'manager' &&
-        product.storeId !== getAssignedStore(req.authUser).storeId
+        !managerManagesStore(req.authUser, product.storeId)
       ) {
-        return res.status(404).json({ message: 'Product not found in your store.' });
+        return res.status(404).json({ message: 'Product not found in your stores.' });
       }
 
       const image = await processImageUpload(req.file, 'product');
@@ -1920,11 +2003,37 @@ app.put(
   }
 );
 
-/* ---------- Store manager: products ---------- */
+/* ---------- Store manager: stores + products ---------- */
 
+// Every store the signed-in manager can switch between (primary store first).
+app.get('/api/manager/stores', requireAuth, requireRole('manager'), async (req, res) => {
+  try {
+    const stores = await getManagerStores(req.authUser);
+    const primary = getAssignedStore(req.authUser);
+
+    res.json({
+      stores,
+      primaryStoreId: stores.some((store) => store.storeId === primary.storeId)
+        ? primary.storeId
+        : stores[0]?.storeId || primary.storeId,
+    });
+  } catch (error) {
+    console.error('Manager stores error:', error);
+    res.status(500).json({ message: 'Failed to load your stores' });
+  }
+});
+
+// Products of the selected store (?storeId=) or of the primary store.
 app.get('/api/manager/products', requireAuth, requireRole('manager'), async (req, res) => {
   try {
-    const store = getAssignedStore(req.authUser);
+    const resolved = await resolveManagerStore(req.authUser, req.query.storeId);
+    if (resolved.error) {
+      return res
+        .status(resolved.error.status)
+        .json({ message: resolved.error.message });
+    }
+
+    const { store, stores } = resolved;
     const products = await productCollection
       .find({ storeId: store.storeId })
       .sort({ createdAt: 1, _id: 1 })
@@ -1932,6 +2041,7 @@ app.get('/api/manager/products', requireAuth, requireRole('manager'), async (req
 
     res.json({
       store,
+      stores,
       products,
       categories: await getApprovedCategoryNames(),
       lowStockThreshold: LOW_STOCK_THRESHOLD,
@@ -1939,6 +2049,40 @@ app.get('/api/manager/products', requireAuth, requireRole('manager'), async (req
   } catch (error) {
     console.error('Manager products error:', error);
     res.status(500).json({ message: 'Failed to load store products' });
+  }
+});
+
+// One product from any store the manager manages (used by the edit form, so a
+// product opens in its own store even when another store is selected).
+app.get('/api/manager/products/:id', requireAuth, requireRole('manager'), async (req, res) => {
+  try {
+    const productId = String(req.params.id || '').trim();
+    if (!OBJECT_ID_PATTERN.test(productId)) {
+      return res.status(400).json({ message: 'Invalid product id' });
+    }
+
+    const stores = await getManagerStores(req.authUser);
+    const product = await productCollection.findOne({
+      _id: new ObjectId(productId),
+    });
+    const store = product
+      ? stores.find((item) => item.storeId === product.storeId)
+      : null;
+
+    if (!product || !store) {
+      return res.status(404).json({ message: 'Product not found in your stores.' });
+    }
+
+    res.json({
+      store,
+      stores,
+      products: [product],
+      categories: await getApprovedCategoryNames(),
+      lowStockThreshold: LOW_STOCK_THRESHOLD,
+    });
+  } catch (error) {
+    console.error('Manager product error:', error);
+    res.status(500).json({ message: 'Failed to load the product' });
   }
 });
 
@@ -2078,16 +2222,32 @@ app.post('/api/manager/categories', requireAuth, requireRole('manager'), async (
   }
 });
 
-// Adds a product to the signed-in manager's store (store details come from the user)
+// Adds a product to one of the signed-in manager's stores. The store comes from
+// body.storeId and must be assigned to the manager (their primary store is the
+// default when no store is sent).
 app.post('/api/products', requireAuth, requireRole('manager'), async (req, res) => {
   try {
     const body = req.body || {};
+    const resolved = await resolveManagerStore(req.authUser, body.storeId);
+    if (resolved.error) {
+      return res
+        .status(resolved.error.status)
+        .json({ message: resolved.error.message });
+    }
+
+    const { store } = resolved;
+    if (!store.active) {
+      return res.status(400).json({
+        message:
+          'That store is inactive. Choose another store or ask an admin to activate it.',
+      });
+    }
+
     const parsed = parseProductPayload(body, await getApprovedCategoryNames());
     if (parsed.error) {
       return res.status(400).json({ message: parsed.error });
     }
 
-    const store = getAssignedStore(req.authUser);
     const now = new Date();
     const product = {
       ...parsed.values,
@@ -2121,7 +2281,7 @@ app.post('/api/products', requireAuth, requireRole('manager'), async (req, res) 
   }
 });
 
-// Updates a product, but only when it belongs to the manager's own store
+// Updates a product, but only when it belongs to one of the manager's stores
 app.put('/api/products/:id', requireAuth, requireRole('manager'), async (req, res) => {
   try {
     const body = req.body || {};
@@ -2130,13 +2290,12 @@ app.put('/api/products/:id', requireAuth, requireRole('manager'), async (req, re
       return res.status(400).json({ message: 'Invalid product id' });
     }
 
-    const store = getAssignedStore(req.authUser);
     const existing = await productCollection.findOne({
       _id: new ObjectId(productId),
     });
 
-    if (!existing || existing.storeId !== store.storeId) {
-      return res.status(404).json({ message: 'Product not found in your store.' });
+    if (!existing || !managerManagesStore(req.authUser, existing.storeId)) {
+      return res.status(404).json({ message: 'Product not found in your stores.' });
     }
 
     const parsed = parseProductPayload(body, await getApprovedCategoryNames());
@@ -2170,7 +2329,7 @@ app.put('/api/products/:id', requireAuth, requireRole('manager'), async (req, re
   }
 });
 
-// Deletes a product from the manager's own store. Past orders keep item snapshots.
+// Deletes a product from one of the manager's stores. Past orders keep item snapshots.
 app.delete('/api/products/:id', requireAuth, requireRole('manager'), async (req, res) => {
   try {
     const productId = String(req.params.id || '').trim();
@@ -2178,13 +2337,12 @@ app.delete('/api/products/:id', requireAuth, requireRole('manager'), async (req,
       return res.status(400).json({ message: 'Invalid product id' });
     }
 
-    const store = getAssignedStore(req.authUser);
     const existing = await productCollection.findOne({
       _id: new ObjectId(productId),
     });
 
-    if (!existing || existing.storeId !== store.storeId) {
-      return res.status(404).json({ message: 'Product not found in your store.' });
+    if (!existing || !managerManagesStore(req.authUser, existing.storeId)) {
+      return res.status(404).json({ message: 'Product not found in your stores.' });
     }
 
     await productCollection.deleteOne({ _id: existing._id });
@@ -2205,7 +2363,14 @@ app.delete('/api/products/:id', requireAuth, requireRole('manager'), async (req,
 
 app.get('/api/manager/overview', requireAuth, requireRole('manager'), async (req, res) => {
   try {
-    const store = getAssignedStore(req.authUser);
+    const resolved = await resolveManagerStore(req.authUser, req.query.storeId);
+    if (resolved.error) {
+      return res
+        .status(resolved.error.status)
+        .json({ message: resolved.error.message });
+    }
+
+    const { store, stores } = resolved;
     const now = new Date();
 
     // Store product + order statistics, weekly sales and recent orders are
@@ -2295,6 +2460,7 @@ app.get('/api/manager/overview', requireAuth, requireRole('manager'), async (req
 
     res.json({
       store,
+      stores,
       stats,
       weeklySales: buildWeeklySales(orderOverview.weeklySales, now),
       recentOrders: orderOverview.recentOrders || [],
@@ -2308,13 +2474,20 @@ app.get('/api/manager/overview', requireAuth, requireRole('manager'), async (req
 
 app.get('/api/manager/orders', requireAuth, requireRole('manager'), async (req, res) => {
   try {
-    const store = getAssignedStore(req.authUser);
+    const resolved = await resolveManagerStore(req.authUser, req.query.storeId);
+    if (resolved.error) {
+      return res
+        .status(resolved.error.status)
+        .json({ message: resolved.error.message });
+    }
+
+    const { store, stores } = resolved;
     const orders = await ordersCollection
       .find(storeOrderFilter(store.storeId))
       .sort({ createdAt: -1 })
       .toArray();
 
-    res.json({ store, orders, statuses: MANAGER_ORDER_STATUSES });
+    res.json({ store, stores, orders, statuses: MANAGER_ORDER_STATUSES });
   } catch (error) {
     console.error('Manager orders error:', error);
     res.status(500).json({ message: 'Failed to load store orders' });
@@ -2340,13 +2513,19 @@ app.patch('/api/manager/orders/:id/status', requireAuth, requireRole('manager'),
       });
     }
 
-    const store = getAssignedStore(req.authUser);
+    // The order can be updated when it contains items from any store the
+    // manager manages (an order with items from several stores appears for each
+    // of those stores).
+    const assignedStoreIds = getAssignedStoreIds(req.authUser);
     const order = await ordersCollection.findOne({
       _id: new ObjectId(orderId),
     });
 
-    if (!order || !orderBelongsToStore(order, store.storeId)) {
-      return res.status(404).json({ message: 'Order not found for your store.' });
+    if (
+      !order ||
+      !assignedStoreIds.some((storeId) => orderBelongsToStore(order, storeId))
+    ) {
+      return res.status(404).json({ message: 'Order not found for your stores.' });
     }
 
     const currentStatus = String(order.status || 'Pending');
@@ -2407,7 +2586,6 @@ app.patch('/api/manager/orders/:id/status', requireAuth, requireRole('manager'),
     const updateFilter = {
       _id: order._id,
       status: order.status,
-      ...storeOrderFilter(store.storeId),
     };
 
     if (isOnlinePayment && !isPaidOnline && nextStatus === 'Cancelled') {
@@ -3341,7 +3519,21 @@ app.get('/api/admin/managers', requireAuth, requireRole('admin'), async (req, re
             active: true,
           });
         }
-        return buildManagerSummary(user, store, products, orders);
+        const assignedStores = getAssignedStoreIds(user).map(
+          (storeId) =>
+            storeMap.get(storeId) || {
+              storeId,
+              storeName: storeId === store.storeId ? store.storeName : storeId,
+              active: true,
+            }
+        );
+        return buildManagerSummary(
+          user,
+          store,
+          products,
+          orders,
+          assignedStores
+        );
       })
       .sort((a, b) => a.name.localeCompare(b.name));
 
@@ -3375,39 +3567,100 @@ app.patch('/api/admin/managers/:id/store', requireAuth, requireRole('admin'), as
       return res.status(400).json({ message: 'This account is not a store manager.' });
     }
 
-    const storeId = String(body.storeId || '').trim();
-    const catalog = await getStoreCatalog();
-    const store = catalog.find((item) => item.storeId === storeId);
+    // Admins can assign one or several stores. storeIds is the full list (the
+    // first one becomes the manager's primary store); storeId stays supported
+    // for older clients that only send a single store.
+    const rawStoreIds = Array.isArray(body.storeIds)
+      ? body.storeIds
+      : body.storeId !== undefined
+        ? [body.storeId]
+        : [];
+    const requestedStoreIds = [];
 
-    if (!store) {
-      return res.status(400).json({ message: 'Please choose a valid store.' });
+    for (const value of rawStoreIds) {
+      const storeId = String(value || '').trim();
+      if (storeId && !requestedStoreIds.includes(storeId)) {
+        requestedStoreIds.push(storeId);
+      }
     }
 
-    if (store.active === false) {
+    if (requestedStoreIds.length === 0) {
       return res.status(400).json({
-        message: 'That store is inactive. Activate it first or choose another store.',
+        message: 'Choose at least one store for this manager.',
       });
     }
 
+    const catalog = await getStoreCatalog();
+    const storeMap = new Map(catalog.map((item) => [item.storeId, item]));
+    const currentStoreIds = getAssignedStoreIds(manager);
+    const selectedStores = [];
+
+    for (const storeId of requestedStoreIds) {
+      const store = storeMap.get(storeId);
+
+      if (!store) {
+        return res.status(400).json({ message: 'Please choose a valid store.' });
+      }
+
+      // Inactive stores cannot be added, but a store the manager already has
+      // can stay selected while other stores are added or removed.
+      if (store.active === false && !currentStoreIds.includes(storeId)) {
+        return res.status(400).json({
+          message: `"${store.storeName}" is inactive. Activate it first or choose another store.`,
+        });
+      }
+
+      selectedStores.push(store);
+    }
+
+    const primaryStore = selectedStores[0];
+    const nextStoreIds = selectedStores.map((store) => store.storeId);
     const updatedAt = new Date();
     await userCollection.updateOne(
       { _id: manager._id },
-      { $set: { storeId: store.storeId, storeName: store.storeName, updatedAt } }
+      {
+        $set: {
+          storeId: primaryStore.storeId,
+          storeName: primaryStore.storeName,
+          storeIds: nextStoreIds,
+          updatedAt,
+        },
+      }
     );
 
     const [products, orders] = await Promise.all([
       productCollection.find({}).toArray(),
       ordersCollection.find({}).toArray(),
     ]);
-    const summary = buildManagerSummary(
-      { ...manager, storeId: store.storeId, storeName: store.storeName, updatedAt },
-      store,
-      products,
-      orders
+    const assignedStores = nextStoreIds.map(
+      (storeId) =>
+        storeMap.get(storeId) || {
+          storeId,
+          storeName: storeId,
+          active: true,
+        }
     );
+    const summary = buildManagerSummary(
+      {
+        ...manager,
+        storeId: primaryStore.storeId,
+        storeName: primaryStore.storeName,
+        storeIds: nextStoreIds,
+        updatedAt,
+      },
+      primaryStore,
+      products,
+      orders,
+      assignedStores
+    );
+    const managerName = manager.name || 'Manager';
+    const storeNames = selectedStores.map((store) => store.storeName);
 
     res.json({
-      message: `${manager.name || 'Manager'} is now assigned to ${store.storeName}.`,
+      message:
+        storeNames.length === 1
+          ? `${managerName} is now assigned to ${storeNames[0]}.`
+          : `${managerName} can now manage ${storeNames.join(', ')}.`,
       manager: summary,
     });
   } catch (error) {
@@ -3422,10 +3675,14 @@ app.patch('/api/admin/managers/:id/store', requireAuth, requireRole('admin'), as
 
 app.get('/api/admin/users', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const [users, orders] = await Promise.all([
+    const [users, orders, catalog] = await Promise.all([
       userCollection.find({}).toArray(),
       ordersCollection.find({}).toArray(),
+      getStoreCatalog(),
     ]);
+    const storeNameById = new Map(
+      catalog.map((store) => [store.storeId, store.storeName])
+    );
 
     const summaries = users
       .map((user) => {
@@ -3438,6 +3695,16 @@ app.get('/api/admin/users', requireAuth, requireRole('admin'), async (req, res) 
                 storeId: String(user.storeId || '').trim(),
                 storeName: String(user.storeName || '').trim(),
               };
+        const storeNames =
+          role === 'manager'
+            ? getAssignedStoreIds(user).map(
+                (storeId) =>
+                  storeNameById.get(storeId) ||
+                  (storeId === store.storeId ? store.storeName : storeId)
+              )
+            : store.storeName
+              ? [store.storeName]
+              : [];
         const userOrders = orders.filter((order) => order.userId === id);
         const totalSpent = userOrders
           .filter((order) => order.status === 'Delivered')
@@ -3453,6 +3720,7 @@ app.get('/api/admin/users', requireAuth, requireRole('admin'), async (req, res) 
           active: isUserActive(user),
           storeId: store.storeId,
           storeName: store.storeName,
+          storeNames,
           orderCount: userOrders.length,
           totalSpent: roundMoney(totalSpent),
           createdAt: user.createdAt || null,
@@ -3578,7 +3846,7 @@ const buildStoreSummary = (store, { products, orders, users }) => {
   const managerCount = users.filter(
     (user) =>
       normalizeRole(user.role) === 'manager' &&
-      getAssignedStore(user).storeId === storeId
+      managerManagesStore(user, storeId)
   ).length;
 
   return {
@@ -3772,9 +4040,9 @@ app.delete('/api/admin/stores/:storeId', requireAuth, requireRole('admin'), asyn
 
     if (summary.managerCount > 0) {
       return res.status(409).json({
-        message: `Reassign the ${summary.managerCount} store ${
+        message: `Remove this store from the ${summary.managerCount} store ${
           summary.managerCount === 1 ? 'manager' : 'managers'
-        } assigned to this store before deleting it.`,
+        } who manage it (Manage Store Managers → Edit stores) before deleting it.`,
       });
     }
 
@@ -3926,10 +4194,11 @@ const getStoreUsageCounts = async (storeId) => {
   return { productCount, orderCount };
 };
 
-// Live details of the signed-in manager's store, including whether a delete
-// request is currently allowed.
-const getManagerStoreInfo = async (user) => {
-  const assigned = getAssignedStore(user);
+// Live details of one of the signed-in manager's stores (the selected one, or
+// their primary store), including whether a delete request is allowed.
+const getManagerStoreInfo = async (user, requestedStoreId = '') => {
+  const resolved = await resolveManagerStore(user, requestedStoreId);
+  const assigned = resolved.store || getAssignedStore(user);
   const store = await findStoreById(assigned.storeId);
   const storeId = store?.storeId || assigned.storeId;
   const storeName = store?.storeName || assigned.storeName;
@@ -4110,7 +4379,7 @@ const notifyManagerOfStoreRequest = async (request, event, reason = '') => {
     title = 'Store request accepted';
 
     if (request.type === 'add') {
-      message = `Your request to add "${storeLabel}" was accepted. The store is live and you are now assigned as its manager.`;
+      message = `Your request to add "${storeLabel}" was accepted. The store is live and added to the stores you manage — use the store switcher to open it.`;
     } else if (request.type === 'update') {
       message = `Your request to update "${storeLabel}" was accepted. The new store details are now live.`;
     } else {
@@ -4137,6 +4406,58 @@ const notifyManagerOfStoreRequest = async (request, event, reason = '') => {
   });
 };
 
+// Removes a deleted store from every manager who managed it. If it was their
+// primary store, the next store they manage becomes primary; managers left
+// with no store fall back to the default store.
+const removeStoreFromManagers = async (storeId, now) => {
+  const managers = await userCollection
+    .find({ $or: [{ storeId }, { storeIds: storeId }] })
+    .toArray();
+
+  for (const manager of managers) {
+    const remainingIds = getAssignedStoreIds(manager).filter(
+      (id) => id !== storeId
+    );
+    const primary = getAssignedStore(manager);
+
+    if (primary.storeId !== storeId) {
+      await userCollection.updateOne(
+        { _id: manager._id },
+        remainingIds.length > 1
+          ? { $set: { storeIds: remainingIds, updatedAt: now } }
+          : { $unset: { storeIds: '' }, $set: { updatedAt: now } }
+      );
+      continue;
+    }
+
+    if (remainingIds.length === 0) {
+      await userCollection.updateOne(
+        { _id: manager._id },
+        {
+          $unset: { storeId: '', storeName: '', storeIds: '' },
+          $set: { updatedAt: now },
+        }
+      );
+      continue;
+    }
+
+    const nextPrimaryId = remainingIds[0];
+    const nextPrimaryStore = await findStoreById(nextPrimaryId);
+
+    await userCollection.updateOne(
+      { _id: manager._id },
+      {
+        $set: {
+          storeId: nextPrimaryId,
+          storeName: nextPrimaryStore?.storeName || nextPrimaryId,
+          storeIds: remainingIds,
+          updatedAt: now,
+        },
+      }
+    );
+  }
+};
+
 // Called after an admin accepts a request. Validates the manager and store one
 // more time, then applies the change and returns { applied } or { status, error }.
 const applyAcceptedStoreRequest = async (request, reviewer) => {
@@ -4154,12 +4475,18 @@ const applyAcceptedStoreRequest = async (request, reviewer) => {
     };
   }
 
-  // The request was written for the store the manager had at that time
-  if (getAssignedStore(requester).storeId !== request.managerStoreId) {
+  // Update / delete requests target one store the manager manages. If an admin
+  // removed that store from the manager since, the request can no longer apply.
+  const requesterStoreIds = getAssignedStoreIds(requester);
+  const requestStoreId =
+    normalizeStoreId(request.targetStoreId) ||
+    normalizeStoreId(request.managerStoreId);
+
+  if (request.type !== 'add' && !requesterStoreIds.includes(requestStoreId)) {
     return {
       status: 409,
       error:
-        "The manager's store assignment changed after this request was submitted. Reject this request instead.",
+        'The manager no longer manages this store. Reject this request instead.',
     };
   }
 
@@ -4187,10 +4514,23 @@ const applyAcceptedStoreRequest = async (request, reviewer) => {
     };
     await storesCollection.insertOne(store);
 
-    // The manager who requested the new store becomes its manager
+    // The new store is added to the stores the manager already manages. Their
+    // existing primary store stays selected; the new store is reached through
+    // the manager's store switcher.
+    const currentStore = getAssignedStore(requester);
+    const nextStoreIds = requesterStoreIds.includes(store.storeId)
+      ? requesterStoreIds
+      : [...requesterStoreIds, store.storeId];
     await userCollection.updateOne(
       { _id: requester._id },
-      { $set: { storeId: store.storeId, storeName: store.storeName, updatedAt: now } }
+      {
+        $set: {
+          storeId: currentStore.storeId,
+          storeName: currentStore.storeName,
+          storeIds: nextStoreIds,
+          updatedAt: now,
+        },
+      }
     );
 
     return {
@@ -4203,7 +4543,7 @@ const applyAcceptedStoreRequest = async (request, reviewer) => {
     };
   }
 
-  const store = await findStoreById(request.targetStoreId);
+  const store = await findStoreById(requestStoreId);
   if (!store) {
     return {
       status: 409,
@@ -4313,11 +4653,9 @@ const applyAcceptedStoreRequest = async (request, reviewer) => {
 
   await storesCollection.deleteOne({ _id: store._id });
 
-  // Managers assigned to the deleted store fall back to the default store
-  await userCollection.updateMany(
-    { storeId: store.storeId },
-    { $unset: { storeId: '', storeName: '' }, $set: { updatedAt: now } }
-  );
+  // Managers who managed the deleted store lose it; a multi-store manager keeps
+  // their other stores, a manager left with none falls back to the default store
+  await removeStoreFromManagers(store.storeId, now);
 
   // Any other open request for the same store can no longer be applied
   const otherOpenRequests = await storeRequestsCollection
@@ -4375,10 +4713,17 @@ const applyAcceptedStoreRequest = async (request, reviewer) => {
 
 app.get('/api/manager/store-requests', requireAuth, requireRole('manager'), async (req, res) => {
   try {
+    const resolved = await resolveManagerStore(req.authUser, req.query.storeId);
+    if (resolved.error) {
+      return res
+        .status(resolved.error.status)
+        .json({ message: resolved.error.message });
+    }
+
     const userId = req.authUser._id.toString();
     const [requests, store] = await Promise.all([
       storeRequestsCollection.find({ requestedByUserId: userId }).toArray(),
-      getManagerStoreInfo(req.authUser),
+      getManagerStoreInfo(req.authUser, resolved.store.storeId),
     ]);
     const sorted = sortStoreRequestsForStaff(requests);
     const openRequest =
@@ -4388,6 +4733,7 @@ app.get('/api/manager/store-requests', requireAuth, requireRole('manager'), asyn
 
     res.json({
       store,
+      stores: resolved.stores,
       requests: sorted.map(toStoreRequestDto),
       summary: buildStoreRequestSummary(requests),
       openRequest: openRequest ? toStoreRequestDto(openRequest) : null,
@@ -4424,8 +4770,28 @@ app.post('/api/manager/store-requests', requireAuth, requireRole('manager'), asy
       });
     }
 
-    const managerStore = getAssignedStore(req.authUser);
-    const currentStoreDoc = await findStoreById(managerStore.storeId);
+    // "add" requests add a brand-new store to the manager's store list, starting
+    // from their primary store. Update / delete requests target the store the
+    // manager currently has selected in the store switcher.
+    let targetStore;
+
+    if (type === 'add') {
+      const primary = getAssignedStore(req.authUser);
+      targetStore = { storeId: primary.storeId, storeName: primary.storeName };
+    } else {
+      const resolved = await resolveManagerStore(req.authUser, body.storeId);
+      if (resolved.error) {
+        return res
+          .status(resolved.error.status)
+          .json({ message: resolved.error.message });
+      }
+      targetStore = {
+        storeId: resolved.store.storeId,
+        storeName: resolved.store.storeName,
+      };
+    }
+
+    const currentStoreDoc = await findStoreById(targetStore.storeId);
     const now = new Date();
     const request = {
       type,
@@ -4433,9 +4799,9 @@ app.post('/api/manager/store-requests', requireAuth, requireRole('manager'), asy
       requestedByUserId: userId,
       requestedByName: req.authUser.name || '',
       requestedByEmail: req.authUser.email || '',
-      managerStoreId: managerStore.storeId,
-      managerStoreName: currentStoreDoc?.storeName || managerStore.storeName,
-      targetStoreId: type === 'add' ? null : managerStore.storeId,
+      managerStoreId: targetStore.storeId,
+      managerStoreName: currentStoreDoc?.storeName || targetStore.storeName,
+      targetStoreId: type === 'add' ? null : targetStore.storeId,
       storeName: '',
       currentStore: null,
       proposed: null,
@@ -4816,9 +5182,9 @@ app.patch('/api/admin/store-requests/:id/review', requireAuth, requireRole('admi
     let message;
 
     if (finalised.type === 'add') {
-      message = `Store "${finalised.appliedStoreName}" was created and ${
+      message = `Store "${finalised.appliedStoreName}" was created and added to the stores managed by ${
         finalised.requestedByName || 'the manager'
-      } is now assigned to it.`;
+      }.`;
     } else if (finalised.type === 'update') {
       message = `Store "${finalised.appliedStoreName}" was updated successfully.`;
     } else {
